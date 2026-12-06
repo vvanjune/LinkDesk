@@ -3,19 +3,22 @@ import CryptoKit
 
 enum LinkIdentity {
     static func openssl(_ arguments: [String]) throws -> Data {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw NSError(domain: "LinkDesk.Identity", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取或生成本机加密身份。请保留数据目录并查看权限，不要删除已配对的证书。"])
+        // Discovery runs on long-lived worker threads; release Foundation subprocess resources per call.
+        return try autoreleasepool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            process.arguments = arguments
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw NSError(domain: "LinkDesk.Identity", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法读取或生成本机加密身份。请保留数据目录并查看权限，不要删除已配对的证书。"])
+            }
+            return data
         }
-        return data
     }
     static func fingerprint(_ pem: URL) throws -> String {
         let certificate = try openssl(["x509", "-in", pem.path, "-outform", "DER"])

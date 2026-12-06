@@ -94,15 +94,18 @@ final class DiscoveryResponder {
     private let trace: (String) -> Void
     init(trace: @escaping (String) -> Void = { _ in }) { self.trace = trace }
     private static func openssl(_ arguments: [String], input: Data? = nil) -> Data? {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl"); p.arguments = arguments
-        let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-        let incoming = Pipe(); p.standardInput = incoming
-        do {
-            try p.run(); if let input = input { incoming.fileHandleForWriting.write(input) }
-            try? incoming.fileHandleForWriting.close()
-            let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            return p.terminationStatus == 0 ? data : nil
-        } catch { return nil }
+        // Discovery runs on long-lived worker threads; release Foundation subprocess resources per call.
+        return autoreleasepool {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl"); p.arguments = arguments
+            let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+            let incoming = Pipe(); p.standardInput = incoming
+            do {
+                try p.run(); if let input = input { incoming.fileHandleForWriting.write(input) }
+                try? incoming.fileHandleForWriting.close()
+                let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+                return p.terminationStatus == 0 ? data : nil
+            } catch { return nil }
+        }
     }
     func start(name: String, identity: URL, role: String = "server", port: UInt16 = 24801) -> Bool {
         guard LinkConfiguration.validName(name), ["server", "client"].contains(role),

@@ -21,7 +21,7 @@ cat > "$LINKDESK_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.linkdesk.native</string>
 <key>CFBundleExecutable</key><string>LinkDesk</string>
 <key>CFBundleShortVersionString</key><string>0.4.7</string>
-<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleVersion</key><string>12</string>
 <key>CFBundleIconFile</key><string>LinkDesk.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

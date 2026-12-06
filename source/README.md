@@ -1,5 +1,14 @@
 # LinkDesk 0.4.7: both platforms
 
+Mac maintenance build 12 (`v0.4.7-pipefix12`) scopes an autorelease pool to each OpenSSL subprocess call in the discovery responder and identity helper. Long-running dispatch workers now release Foundation pipe resources after each invocation. Windows 0.4.7 and both protected cores are unchanged. This does not establish a fix for Windows display failures.
+
+The resource regression runs on one long-lived dispatch work item, without an outer pool that could hide the leak:
+
+```sh
+swiftc -swift-version 5 -parse-as-library macOS/Configuration.swift macOS/Peers.swift macOS/Identity.swift macOS/Discovery.swift tests/SubprocessResourceTests.swift -o /tmp/linkdesk-resource-tests
+/tmp/linkdesk-resource-tests
+```
+
 GPL-2.0-only. Native SwiftUI/AppKit on macOS 13+ Apple Silicon; WPF on Windows x64 with self-contained .NET 10. Both packages use audited system-specific Deskflow 1.27.0 display-safety patches and required runtimes. Both apps build from source/VERSION and display their actual assembled version. Users do not install Deskflow or .NET separately.
 
 ## Connection model
