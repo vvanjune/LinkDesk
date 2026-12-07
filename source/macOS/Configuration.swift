@@ -7,10 +7,50 @@ struct LinkInputSettings: Codable {
     var shift = "shift"
     var invertVertical = false
     var invertHorizontal = false
+    var invertTrackpadVertical = false
+    var invertTrackpadHorizontal = false
     var verticalSpeed = 1.0
     var horizontalSpeed = 1.0
     static let modifiers = ["ctrl", "super", "alt", "shift", "meta", "altgr", "none"]
     static let macToWindows = LinkInputSettings(command: "ctrl", control: "super")
+
+    init(
+        command: String = "super",
+        control: String = "ctrl",
+        option: String = "alt",
+        shift: String = "shift",
+        invertVertical: Bool = false,
+        invertHorizontal: Bool = false,
+        invertTrackpadVertical: Bool = false,
+        invertTrackpadHorizontal: Bool = false,
+        verticalSpeed: Double = 1.0,
+        horizontalSpeed: Double = 1.0
+    ) {
+        self.command = command
+        self.control = control
+        self.option = option
+        self.shift = shift
+        self.invertVertical = invertVertical
+        self.invertHorizontal = invertHorizontal
+        self.invertTrackpadVertical = invertTrackpadVertical
+        self.invertTrackpadHorizontal = invertTrackpadHorizontal
+        self.verticalSpeed = verticalSpeed
+        self.horizontalSpeed = horizontalSpeed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        command = try c.decodeIfPresent(String.self, forKey: .command) ?? "super"
+        control = try c.decodeIfPresent(String.self, forKey: .control) ?? "ctrl"
+        option = try c.decodeIfPresent(String.self, forKey: .option) ?? "alt"
+        shift = try c.decodeIfPresent(String.self, forKey: .shift) ?? "shift"
+        invertVertical = try c.decodeIfPresent(Bool.self, forKey: .invertVertical) ?? false
+        invertHorizontal = try c.decodeIfPresent(Bool.self, forKey: .invertHorizontal) ?? false
+        invertTrackpadVertical = try c.decodeIfPresent(Bool.self, forKey: .invertTrackpadVertical) ?? false
+        invertTrackpadHorizontal = try c.decodeIfPresent(Bool.self, forKey: .invertTrackpadHorizontal) ?? false
+        verticalSpeed = try c.decodeIfPresent(Double.self, forKey: .verticalSpeed) ?? 1.0
+        horizontalSpeed = try c.decodeIfPresent(Double.self, forKey: .horizontalSpeed) ?? 1.0
+    }
     var valid: Bool {
         [command, control, option, shift].allSatisfy { Self.modifiers.contains($0) } &&
         verticalSpeed.isFinite && horizontalSpeed.isFinite &&
@@ -44,6 +84,8 @@ enum LinkConfiguration {
         preventSleep=false
         macScreenSaverSync=false
         macWakeDisplayOnRemoteInput=\(wakeDisplay)
+        macInvertTrackpadYScroll=\(server && input.invertTrackpadVertical)
+        macInvertTrackpadXScroll=\(server && input.invertTrackpadHorizontal)
         [computer_\(local)]
         name=\(local)
         [computer_\(peer)]

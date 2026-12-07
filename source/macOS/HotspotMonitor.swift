@@ -10,6 +10,39 @@ struct HotspotRule: Codable, Identifiable, Equatable {
     var subnetCIDR: String?
     var interfaceName: String?
     var ssid: String?
+    var matchBySubnetOnly: Bool = false
+
+    init(
+        id: String,
+        label: String,
+        gatewayMac: String? = nil,
+        gatewayIP: String? = nil,
+        subnetCIDR: String? = nil,
+        interfaceName: String? = nil,
+        ssid: String? = nil,
+        matchBySubnetOnly: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.gatewayMac = gatewayMac
+        self.gatewayIP = gatewayIP
+        self.subnetCIDR = subnetCIDR
+        self.interfaceName = interfaceName
+        self.ssid = ssid
+        self.matchBySubnetOnly = matchBySubnetOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        gatewayMac = try c.decodeIfPresent(String.self, forKey: .gatewayMac)
+        gatewayIP = try c.decodeIfPresent(String.self, forKey: .gatewayIP)
+        subnetCIDR = try c.decodeIfPresent(String.self, forKey: .subnetCIDR)
+        interfaceName = try c.decodeIfPresent(String.self, forKey: .interfaceName)
+        ssid = try c.decodeIfPresent(String.self, forKey: .ssid)
+        matchBySubnetOnly = try c.decodeIfPresent(Bool.self, forKey: .matchBySubnetOnly) ?? false
+    }
 }
 
 struct NetworkSnapshot: Equatable {
@@ -169,6 +202,7 @@ enum HotspotPolicy {
         } else if let gw = gw, !gw.isEmpty, !(titleParts.first?.contains(gw) ?? false) {
             titleParts.append("网关 \(gw)")
         }
+        let isWindowsHotspotSubnet = cidr == "192.168.137.0/24" || gw == "192.168.137.1"
         return HotspotRule(
             id: UUID().uuidString.lowercased(),
             label: titleParts.joined(separator: " · "),
@@ -176,7 +210,8 @@ enum HotspotPolicy {
             gatewayIP: (gw?.isEmpty ?? true) ? nil : gw,
             subnetCIDR: (cidr?.isEmpty ?? true) ? nil : cidr,
             interfaceName: (iface?.isEmpty ?? true) ? nil : iface,
-            ssid: (ssid?.isEmpty ?? true) ? nil : ssid
+            ssid: (ssid?.isEmpty ?? true) ? nil : ssid,
+            matchBySubnetOnly: isWindowsHotspotSubnet
         )
     }
 
@@ -197,7 +232,7 @@ enum HotspotPolicy {
     static func matches(rule: HotspotRule, snapshot: NetworkSnapshot) -> Bool {
         let ruleMac = normalizeMac(rule.gatewayMac)
         let snapMac = normalizeMac(snapshot.gatewayMac)
-        if let rMac = ruleMac, let sMac = snapMac {
+        if !rule.matchBySubnetOnly, let rMac = ruleMac, let sMac = snapMac {
             if rMac == sMac { return true }
             // 双方都已明确拿到网关 MAC 且不同，说明不是同一台热点/路由器（防同网段误触发）
             return false
@@ -217,7 +252,7 @@ enum HotspotPolicy {
                 return true
             }
         }
-        if ruleMac == nil, rule.subnetCIDR == nil, let rGw = rule.gatewayIP, !rGw.isEmpty {
+        if (rule.matchBySubnetOnly || ruleMac == nil), rule.subnetCIDR == nil, let rGw = rule.gatewayIP, !rGw.isEmpty {
             return snapshot.gatewayIP == rGw
         }
         return false
@@ -245,6 +280,7 @@ final class HotspotMonitor {
     private var store: SCDynamicStore?
     private var debounceWork: DispatchWorkItem?
     private var arpRetryWork: DispatchWorkItem?
+    private var arpSecondRetryWork: DispatchWorkItem?
     private var lastArpProbeIP: String?
     private var stopped = false
 
@@ -292,6 +328,7 @@ final class HotspotMonitor {
             stopped = true
             debounceWork?.cancel(); debounceWork = nil
             arpRetryWork?.cancel(); arpRetryWork = nil
+            arpSecondRetryWork?.cancel(); arpSecondRetryWork = nil
             if let dynamicStore = store {
                 SCDynamicStoreSetDispatchQueue(dynamicStore, nil)
                 store = nil
@@ -325,10 +362,21 @@ final class HotspotMonitor {
             lastArpProbeIP = gw
             Self.triggerArpResolution(for: gw)
             arpRetryWork?.cancel()
+            arpSecondRetryWork?.cancel()
             let retry = DispatchWorkItem { [weak self] in
                 guard let self = self, !self.stopped else { return }
                 let updated = Self.captureSnapshot()
                 DispatchQueue.main.async { self.onChange(updated) }
+                if updated.gatewayMac == nil, updated.gatewayIP == gw {
+                    Self.triggerArpResolution(for: gw)
+                    let second = DispatchWorkItem { [weak self] in
+                        guard let self = self, !self.stopped else { return }
+                        let secondUpdated = Self.captureSnapshot()
+                        DispatchQueue.main.async { self.onChange(secondUpdated) }
+                    }
+                    self.arpSecondRetryWork = second
+                    self.queue.asyncAfter(deadline: .now() + 1.05, execute: second)
+                }
             }
             arpRetryWork = retry
             queue.asyncAfter(deadline: .now() + 0.45, execute: retry)

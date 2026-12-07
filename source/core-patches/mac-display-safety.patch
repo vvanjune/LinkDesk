@@ -1,3 +1,5 @@
+diff --git a/src/lib/client/Client.cpp b/src/lib/client/Client.cpp
+index 7c95626..91519b7 100644
 --- a/src/lib/client/Client.cpp
 +++ b/src/lib/client/Client.cpp
 @@ -32,6 +32,17 @@
@@ -18,7 +20,7 @@
  #include <cstdlib>
  #include <cstring>
  
-@@ -270,41 +281,49 @@
+@@ -270,41 +281,49 @@ void Client::setClipboardDirty(ClipboardID, bool)
  
  void Client::keyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang)
  {
@@ -68,38 +70,48 @@
    m_computer->mouseWheel(xDelta, yDelta);
  }
  
+diff --git a/src/lib/common/Settings.h b/src/lib/common/Settings.h
+index e358043..a6f3b68 100644
 --- a/src/lib/common/Settings.h
 +++ b/src/lib/common/Settings.h
-@@ -53,6 +53,8 @@
+@@ -53,6 +53,10 @@ public:
      inline static const auto LastVersion = QStringLiteral("core/lastVersion");
      inline static const auto Port = QStringLiteral("core/port");
      inline static const auto PreventSleep = QStringLiteral("core/preventSleep");
 +    inline static const auto MacWakeDisplay = QStringLiteral("core/macWakeDisplayOnRemoteInput");
 +    inline static const auto MacScreenSaverSync = QStringLiteral("core/macScreenSaverSync");
++    inline static const auto MacInvertTrackpadYScroll = QStringLiteral("core/macInvertTrackpadYScroll");
++    inline static const auto MacInvertTrackpadXScroll = QStringLiteral("core/macInvertTrackpadXScroll");
      inline static const auto ProcessMode = QStringLiteral("core/processMode");
      inline static const auto ComputerName = QStringLiteral("core/computerName");
      inline static const auto Display = QStringLiteral("core/display");
-@@ -285,6 +287,8 @@
+@@ -285,6 +289,10 @@ private:
      , Core::LastVersion
      , Core::Port
      , Core::PreventSleep
 +    , Core::MacWakeDisplay
 +    , Core::MacScreenSaverSync
++    , Core::MacInvertTrackpadYScroll
++    , Core::MacInvertTrackpadXScroll
      , Core::ProcessMode
      , Core::EnableEnterCommand
      , Core::EnableExitCommand
-@@ -346,6 +350,8 @@
+@@ -346,6 +354,10 @@ private:
      , Gui::ShowVersionInTitle
      , Gui::IgnoreMissingKeyboardLayouts
      , Core::PreventSleep
 +    , Core::MacWakeDisplay
 +    , Core::MacScreenSaverSync
++    , Core::MacInvertTrackpadYScroll
++    , Core::MacInvertTrackpadXScroll
      , Core::EnableEnterCommand
      , Core::EnableExitCommand
      , Client::DynamicConnectionRetry
+diff --git a/src/lib/deskflow/ipc/CoreIpcServer.cpp b/src/lib/deskflow/ipc/CoreIpcServer.cpp
+index 0a854e1..beed029 100644
 --- a/src/lib/deskflow/ipc/CoreIpcServer.cpp
 +++ b/src/lib/deskflow/ipc/CoreIpcServer.cpp
-@@ -29,7 +29,11 @@
+@@ -29,7 +29,11 @@ CoreIpcServer &CoreIpcServer::instance()
  
  void CoreIpcServer::processCommand(QLocalSocket *clientSocket, const QString &command, const QStringList &parts)
  {
@@ -112,6 +124,9 @@
    if (command == QStringLiteral("stop")) {
      LOG_DEBUG("core ipc server got stop message");
      writeToClientSocket(clientSocket, QStringLiteral("ok"));
+diff --git a/src/lib/platform/DisplayWakePolicy.h b/src/lib/platform/DisplayWakePolicy.h
+new file mode 100644
+index 0000000..1774465
 --- /dev/null
 +++ b/src/lib/platform/DisplayWakePolicy.h
 @@ -0,0 +1,24 @@
@@ -139,9 +154,11 @@
 +  bool m_off = false;
 +  bool m_requested = false;
 +};
+diff --git a/src/lib/platform/OSXComputer.h b/src/lib/platform/OSXComputer.h
+index 4a35070..1ed4bed 100644
 --- a/src/lib/platform/OSXComputer.h
 +++ b/src/lib/platform/OSXComputer.h
-@@ -38,6 +38,7 @@
+@@ -38,6 +38,7 @@ class Mutex;
  class Thread;
  class OSXKeyState;
  class OSXScreenSaver;
@@ -149,7 +166,7 @@
  class IEventQueue;
  class Mutex;
  
-@@ -48,6 +49,7 @@
+@@ -48,6 +49,7 @@ public:
    OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync = false);
  
    virtual ~OSXComputer();
@@ -157,7 +174,7 @@
  
    IEventQueue *getEvents() const
    {
-@@ -286,6 +288,10 @@
+@@ -286,6 +288,12 @@ private:
    CFRunLoopRef m_pmRunloop;
    io_connect_t m_pmRootPort;
    IOPMAssertionID m_userActivityAssertionID = kIOPMNullAssertionID;
@@ -165,9 +182,13 @@
 +  void *m_displaySleepObserver = nullptr;
 +  void *m_displayWakeObserver = nullptr;
 +  bool m_screensaverDisabled = false;
++  bool m_invertTrackpadYScroll = false;
++  bool m_invertTrackpadXScroll = false;
  
    // hot key stuff
    HotKeyMap m_hotKeys;
+diff --git a/src/lib/platform/OSXComputer.mm b/src/lib/platform/OSXComputer.mm
+index a09d3f4..a6587bf 100644
 --- a/src/lib/platform/OSXComputer.mm
 +++ b/src/lib/platform/OSXComputer.mm
 @@ -34,6 +34,9 @@
@@ -180,7 +201,7 @@
  #include <AvailabilityMacros.h>
  #include <IOKit/hidsystem/event_status_driver.h>
  #include <dispatch/dispatch.h>
-@@ -82,6 +85,18 @@
+@@ -82,6 +85,18 @@ static inline bool needsEventNumber()
  
  bool OSXComputer::s_testedForGHOM = false;
  bool OSXComputer::s_hasGHOM = false;
@@ -199,7 +220,7 @@
  
  OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync)
      : PlatformComputer(events),
-@@ -182,10 +197,34 @@
+@@ -182,10 +197,41 @@ static inline bool needsEventNumber()
  
    // install the platform event queue
    m_events->adoptBuffer(new OSXEventQueueBuffer(m_events));
@@ -219,6 +240,13 @@
 +  }
 +  s_linkDeskComputer = this;
 +  LOG_INFO("LinkDesk display policy: no wake on connection/enter; input wake=%s", Settings::value(Settings::Core::MacWakeDisplay).toBool() ? "enabled" : "disabled");
++  m_invertTrackpadYScroll = Settings::value(Settings::Core::MacInvertTrackpadYScroll).toBool();
++  m_invertTrackpadXScroll = Settings::value(Settings::Core::MacInvertTrackpadXScroll).toBool();
++  LOG_INFO(
++      "LinkDesk trackpad remote scroll invert: y=%s x=%s",
++      m_invertTrackpadYScroll ? "enabled" : "disabled",
++      m_invertTrackpadXScroll ? "enabled" : "disabled"
++  );
  }
  
  OSXComputer::~OSXComputer()
@@ -234,7 +262,7 @@
    disable();
  
    m_events->adoptBuffer(nullptr);
-@@ -802,12 +841,8 @@
+@@ -802,12 +848,8 @@ static inline bool needsEventNumber()
      // reset buttons
      m_buttonState.reset();
  
@@ -249,7 +277,7 @@
  
      avoidSupression();
    }
-@@ -857,20 +892,26 @@
+@@ -857,20 +899,26 @@ static inline bool needsEventNumber()
  void OSXComputer::openScreensaver(bool notify)
  {
    m_screensaverNotify = notify;
@@ -278,3 +306,34 @@
    if (activate) {
      m_screensaver->activate();
    } else {
+@@ -1699,12 +1747,25 @@ static inline bool needsEventNumber()
+     // the move below instead of returning (leaking) it to local apps.
+     computer->onMouseMove(event);
+     break;
+-  case kCGEventScrollWheel:
+-    computer->onMouseWheel(
+-        computer->mapScrollWheelToDeskflow(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2)),
+-        computer->mapScrollWheelToDeskflow(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1))
+-    );
++  case kCGEventScrollWheel: {
++    int32_t xDelta = computer->mapScrollWheelToDeskflow(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2));
++    int32_t yDelta = computer->mapScrollWheelToDeskflow(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1));
++    // Genuine macOS trackpad gestures carry both isContinuous=1 and non-zero scroll/momentum phase;
++    // physical mouse wheels and synthetic smooth-scroll tools (e.g. Mos) carry zero gesture phase.
++    const bool isContinuous = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
++    const int64_t scrollPhase = CGEventGetIntegerValueField(event, static_cast<CGEventField>(99));
++    const int64_t momentumPhase = CGEventGetIntegerValueField(event, static_cast<CGEventField>(123));
++    if (isContinuous && (scrollPhase != 0 || momentumPhase != 0)) {
++      if (computer->m_invertTrackpadYScroll) {
++        yDelta = -yDelta;
++      }
++      if (computer->m_invertTrackpadXScroll) {
++        xDelta = -xDelta;
++      }
++    }
++    computer->onMouseWheel(xDelta, yDelta);
+     break;
++  }
+   case kCGEventKeyDown:
+   case kCGEventKeyUp:
+   case kCGEventFlagsChanged:

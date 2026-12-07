@@ -24,18 +24,59 @@
      <Border Visibility="{Binding HotspotTemporaryOverride,Converter={StaticResource BoolToVis}}" Background="#F5F5F0" CornerRadius="12" Padding="12" Margin="0,0,0,18">
       <TextBlock Text="当前处于临时开启状态，下次切换网络后将自动恢复热点策略。" FontSize="12" Foreground="#7C8090" TextWrapping="Wrap"/>
      </Border>
-     <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="65"/><ColumnDefinition/></Grid.ColumnDefinitions>
-      <Border Background="#F5F5F0" CornerRadius="16" Padding="22"><StackPanel><TextBlock Text="▱" FontSize="58" HorizontalAlignment="Center"/><TextBlock Text="{Binding LocalName}" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,10,0,0"/><TextBlock Text="本机 · Windows" FontSize="12" Foreground="#8A8E9C" HorizontalAlignment="Center" Margin="0,8,0,0"/></StackPanel></Border>
-      <TextBlock Grid.Column="1" Text="⇄" Foreground="#4C52D4" FontSize="28" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-      <Border Grid.Column="2" Background="#F5F5F0" CornerRadius="16" Padding="22"><StackPanel><TextBlock Text="▰" FontSize="58" HorizontalAlignment="Center"/><TextBlock Text="{Binding CurrentPeerLabel}" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,10,0,0"/><TextBlock Text="{Binding CurrentPeerSummary}" TextWrapping="Wrap" FontSize="12" Foreground="#8A8E9C" HorizontalAlignment="Center" Margin="0,8,0,0"/></StackPanel></Border>
-     </Grid>
-     <Border Height="1" Background="#EDEDF1" Margin="0,24,0,20"/>
+     <Border Background="#F5F5F0" CornerRadius="16" Padding="14" Margin="0,0,0,10">
+      <StackPanel>
+       <Canvas x:Name="LayoutCanvas" Height="270" ClipToBounds="True" SizeChanged="LayoutCanvas_SizeChanged">
+        <Border x:Name="SlotUp" Width="174" Height="74" CornerRadius="14" Background="#80FFFFFF" BorderBrush="#C8CAD4" BorderThickness="1.5" Tag="up" MouseLeftButtonUp="Slot_MouseLeftButtonUp" Cursor="Hand">
+         <TextBlock x:Name="SlotUpLabel" Text="放到上方" FontSize="12" Foreground="#7C8090" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="SlotDown" Width="174" Height="74" CornerRadius="14" Background="#80FFFFFF" BorderBrush="#C8CAD4" BorderThickness="1.5" Tag="down" MouseLeftButtonUp="Slot_MouseLeftButtonUp" Cursor="Hand">
+         <TextBlock x:Name="SlotDownLabel" Text="放到下方" FontSize="12" Foreground="#7C8090" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="SlotLeft" Width="174" Height="74" CornerRadius="14" Background="#80FFFFFF" BorderBrush="#C8CAD4" BorderThickness="1.5" Tag="left" MouseLeftButtonUp="Slot_MouseLeftButtonUp" Cursor="Hand">
+         <TextBlock x:Name="SlotLeftLabel" Text="放到左侧" FontSize="12" Foreground="#7C8090" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="SlotRight" Width="174" Height="74" CornerRadius="14" Background="#80FFFFFF" BorderBrush="#C8CAD4" BorderThickness="1.5" Tag="right" MouseLeftButtonUp="Slot_MouseLeftButtonUp" Cursor="Hand">
+         <TextBlock x:Name="SlotRightLabel" Text="放到右侧" FontSize="12" Foreground="#7C8090" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="LayoutArrowBadge" Width="30" Height="30" CornerRadius="15" Background="#F0FFFFFF" IsHitTestVisible="False">
+         <TextBlock x:Name="LayoutArrowText" Text="⇄" Foreground="#4C52D4" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="LocalCard" Width="174" Height="74" CornerRadius="14" Background="White" BorderBrush="#404C52D4" BorderThickness="1.5" Padding="12,10">
+         <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="{Binding LocalName}" FontWeight="Bold" TextTrimming="CharacterEllipsis" HorizontalAlignment="Center"/>
+          <TextBlock Text="本机 · Windows" FontSize="11" Foreground="#8A8E9C" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+         </StackPanel>
+        </Border>
+        <Border x:Name="PeerCard" Width="174" Height="74" CornerRadius="14" Background="White" BorderBrush="#D9DBE3" BorderThickness="1.5" Padding="12,10" Cursor="SizeAll" MouseLeftButtonDown="PeerCard_MouseLeftButtonDown" MouseMove="PeerCard_MouseMove" MouseLeftButtonUp="PeerCard_MouseLeftButtonUp">
+         <StackPanel VerticalAlignment="Center">
+          <TextBlock Text="{Binding CurrentPeerLabel}" FontWeight="Bold" TextTrimming="CharacterEllipsis" HorizontalAlignment="Center"/>
+          <TextBlock Text="{Binding CurrentPeerSummary}" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="#8A8E9C" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+         </StackPanel>
+        </Border>
+       </Canvas>
+       <TextBlock x:Name="LayoutCanvasHint" Text="按住另一台电脑拖动到本机的上、下、左、右即可切换跨屏方向（或直接点击虚线框），修改后自动应用。" FontSize="12" Foreground="#7C8090" TextWrapping="Wrap" Margin="4,10,4,0"/>
+      </StackPanel>
+     </Border>
+     <Border Height="1" Background="#EDEDF1" Margin="0,16,0,18"/>
      <Grid><StackPanel><TextBlock Text="连接地址" Foreground="#8A8E9C" FontSize="12"/><TextBlock Text="{Binding Address}" FontFamily="Consolas" FontSize="19" Margin="0,8,0,0"/><TextBlock Text="{Binding DiscoveryStatus}" FontSize="11" Foreground="#8A8E9C" Margin="0,7,170,0" TextWrapping="Wrap"/></StackPanel><Button Content="{Binding StartLabel}" Click="ToggleConnection" Background="#4C52D4" Foreground="White" HorizontalAlignment="Right" VerticalAlignment="Center"/></Grid>
-     <Border Height="1" Background="#EDEDF1" Margin="0,20,0,14"/>
+     <Border Height="1" Background="#EDEDF1" Margin="0,18,0,14"/>
+     <DockPanel Margin="0,0,0,14">
+      <Button Content="选择配对设备" Click="ShowDevices" DockPanel.Dock="Right" Padding="14,7" VerticalAlignment="Center"/>
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+       <TextBlock Text="切换方式" Foreground="#7C8090" VerticalAlignment="Center" Margin="0,0,12,0"/>
+       <ComboBox SelectedValuePath="Tag" SelectedValue="{Binding SwitchDelayChoice}" IsEnabled="{Binding CanMap}" SelectionChanged="ConnectionOptionChanged" Padding="10,6" Width="210">
+        <ComboBoxItem Tag="0" Content="立即切换（默认）"/>
+        <ComboBoxItem Tag="250" Content="指针停留 250 毫秒后切换"/>
+        <ComboBoxItem Tag="500" Content="指针停留 500 毫秒后切换"/>
+        <ComboBoxItem Tag="1000" Content="指针停留 1 秒后切换"/>
+       </ComboBox>
+      </StackPanel>
+     </DockPanel>
+     <Border Height="1" Background="#EDEDF1" Margin="0,4,0,14"/>
      <TextBlock Text="本机指纹 · 首次配对时供另一台电脑核对" FontSize="12" Foreground="#8A8E9C"/>
      <TextBox Text="{Binding LocalFingerprint,Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11" BorderThickness="0" Background="White" Padding="0" Margin="0,8,0,0" AutomationProperties.Name="本机指纹"/>
     </StackPanel></Border>
-    <Border Background="#FCFCFA" CornerRadius="18" Padding="24" Margin="0,22,0,0"><StackPanel><TextBlock Text="连接方式" FontWeight="Bold"/><TextBlock Text="两台电脑连到同一路由器、热点或可互通的局域网即可。屏幕位置由共享键鼠的电脑设置。" TextWrapping="Wrap" Margin="0,12,0,0" Foreground="#7C8090"/><ComboBox SelectedValuePath="Tag" SelectedValue="{Binding Layout}" IsEnabled="{Binding CanMap}" SelectionChanged="ConnectionOptionChanged" Padding="10,7" Margin="0,16,0,0"><ComboBoxItem Tag="right" Content="另一台电脑在右侧"/><ComboBoxItem Tag="left" Content="另一台电脑在左侧"/><ComboBoxItem Tag="up" Content="另一台电脑在上方"/><ComboBoxItem Tag="down" Content="另一台电脑在下方"/></ComboBox><TextBlock Text="切换方式（防误触）" Foreground="#7C8090" Margin="0,16,0,0"/><ComboBox SelectedValuePath="Tag" SelectedValue="{Binding SwitchDelayChoice}" IsEnabled="{Binding CanMap}" SelectionChanged="ConnectionOptionChanged" Padding="10,7" Margin="0,8,0,0"><ComboBoxItem Tag="0" Content="立即切换（默认）"/><ComboBoxItem Tag="250" Content="指针停留 250 毫秒后切换"/><ComboBoxItem Tag="500" Content="指针停留 500 毫秒后切换"/><ComboBoxItem Tag="1000" Content="指针停留 1 秒后切换"/></ComboBox><TextBlock Text="指针移出屏幕边缘时切换，键盘会跟随。选择“停留”可避免指针擦边时误切换；保存后自动应用。" TextWrapping="Wrap" FontSize="12" Foreground="#8A8E9C" Margin="0,10,0,0"/><Button Content="选择配对设备" Click="ShowDevices" HorizontalAlignment="Left" Margin="0,18,0,0"/></StackPanel></Border>
    </StackPanel>
    <StackPanel x:Name="DevicesPage" Visibility="Collapsed">
     <Border Background="White" CornerRadius="20" Padding="24"><StackPanel>
@@ -84,9 +125,17 @@
      <ItemsControl ItemsSource="{Binding HotspotRules}"><ItemsControl.ItemTemplate><DataTemplate>
       <Border Background="#F5F5F0" CornerRadius="12" Padding="12" Margin="0,0,0,8">
        <DockPanel>
-        <Button Content="删除" Tag="{Binding Id}" Click="RemoveHotspotRule" DockPanel.Dock="Right" Padding="12,6" VerticalAlignment="Center"/>
+        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+         <Button Content="{Binding ToggleMatchModeText}" Tag="{Binding Id}" Click="ToggleHotspotMatchMode" Visibility="{Binding CanToggleMatchMode,Converter={StaticResource BoolToVis}}" Padding="10,6" Margin="0,0,8,0"/>
+         <Button Content="删除" Tag="{Binding Id}" Click="RemoveHotspotRule" Padding="12,6"/>
+        </StackPanel>
         <StackPanel Margin="0,0,12,0">
-         <TextBlock Text="{Binding Label}" FontWeight="SemiBold"/>
+         <StackPanel Orientation="Horizontal">
+          <TextBlock Text="{Binding Label}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          <Border Background="#EAEAF5" CornerRadius="8" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
+           <TextBlock Text="{Binding MatchModeLabel}" FontSize="11" Foreground="#4C52D4"/>
+          </Border>
+         </StackPanel>
          <TextBlock Text="{Binding Summary}" FontSize="11" Foreground="#7C8090" Margin="0,4,0,0"/>
         </StackPanel>
        </DockPanel>
@@ -121,7 +170,7 @@
 <Grid Margin="0,0,0,20"><Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition/><ColumnDefinition Width="65"/></Grid.ColumnDefinitions><TextBlock Text="横向滚动速度" VerticalAlignment="Center"/><Slider Grid.Column="1" Minimum="0.1" Maximum="3" TickFrequency="0.1" IsSnapToTickEnabled="True" Value="{Binding HorizontalSpeed}" AutomationProperties.Name="横向滚动速度"/><TextBlock Grid.Column="2" Text="{Binding HorizontalSpeed,StringFormat={}{0:F1}×}" HorizontalAlignment="Right" VerticalAlignment="Center"/></Grid>
 <Button Content="恢复滚动默认值" Click="ResetScrolling" HorizontalAlignment="Left"/></StackPanel>
 </StackPanel></Border>
-<Grid Margin="0,22,0,0"><TextBlock Text="保存后自动应用：共享运行中会重新加载连接。" Foreground="#8A8E9C" FontSize="12" VerticalAlignment="Center" Margin="0,0,160,0" TextWrapping="Wrap"/><Button Content="保存键鼠设置" Click="SaveInput" HorizontalAlignment="Right" Background="#4C52D4" Foreground="White"/></Grid>
+<Grid Margin="0,22,0,0"><TextBlock Text="修改后会自动保存并重新加载共享连接。" Foreground="#8A8E9C" FontSize="12" VerticalAlignment="Center" Margin="0,0,160,0" TextWrapping="Wrap"/><Button Content="立即保存并应用" Click="SaveInput" HorizontalAlignment="Right" Background="#4C52D4" Foreground="White"/></Grid>
 </StackPanel>
    <StackPanel x:Name="LogsPage" Visibility="Collapsed"><Border Background="White" CornerRadius="20" Padding="24"><StackPanel><DockPanel><Button Content="复制日志" Click="CopyLogs" DockPanel.Dock="Right"/><TextBlock Text="最近 300 条记录" FontWeight="Bold" VerticalAlignment="Center"/></DockPanel><ListBox ItemsSource="{Binding Logs}" FontFamily="Consolas" FontSize="11" Height="430" BorderThickness="0" Margin="0,18,0,0" ScrollViewer.HorizontalScrollBarVisibility="Auto"/></StackPanel></Border></StackPanel>
   </StackPanel></ScrollViewer>

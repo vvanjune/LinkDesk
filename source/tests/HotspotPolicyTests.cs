@@ -39,12 +39,15 @@ var noHotspotSnap = new NetworkSnapshot(
 Check(HotspotPolicy.Evaluate(true, new[] { hotspotRule }, false, noHotspotSnap).IsStandby, "should standby when hotspot is off");
 Check(HotspotPolicy.Evaluate(true, new[] { hotspotRule }, true, noHotspotSnap).Kind == HotspotEvaluationKind.OverrideActive, "override failed");
 
-// 2. 外部热点网关 MAC 防误匹配
+// 2. 外部热点网关 MAC 宽松/严格模式测试（192.168.137.0/24 默认宽松，切回严格时拒绝不同 MAC）
 var extHotspot = new NetworkSnapshot("WLAN", "192.168.137.8", "192.168.137.0/24", "192.168.137.1", "aa:bb:cc:11:22:33", false, null, new[] { "192.168.137.0/24" });
 var extRule = HotspotPolicy.MakeRule(extHotspot) ?? throw new Exception("ext rule missing");
 var sameSubnetDiffMac = new NetworkSnapshot("WLAN", "192.168.137.9", "192.168.137.0/24", "192.168.137.1", "de:ad:be:ef:00:01", false, null, new[] { "192.168.137.0/24" });
+Check(extRule.MatchBySubnetOnly, "192.168.137.0/24 should default to loose subnet match");
 Check(HotspotPolicy.Matches(extRule, extHotspot), "ext rule failed on real match");
-Check(!HotspotPolicy.Matches(extRule, sameSubnetDiffMac), "same subnet different gateway MAC matched");
+Check(HotspotPolicy.Matches(extRule, sameSubnetDiffMac), "loose mode did not tolerate gateway MAC change");
+extRule.MatchBySubnetOnly = false;
+Check(!HotspotPolicy.Matches(extRule, sameSubnetDiffMac), "strict mode matched different gateway MAC");
 Check(HotspotPolicy.IsDuplicateRule(extRule, new[] { extRule }), "duplicate detection failed");
 
 Console.WriteLine("Windows HotspotPolicy checks passed.");

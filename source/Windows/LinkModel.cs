@@ -204,18 +204,20 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private string lastNetworkIdentityKey="";
  private bool stoppedManuallyOnCurrentNetwork;
  private bool initialized;
+ private bool restoringInput;
+ private CancellationTokenSource? inputApplyCts;
  public bool CanManualHost=>CanEdit&&!Server;
  public string LocalFingerprint {get;private set;}="正在准备本机身份…";
  private string discoveryStatus="正在查找局域网设备";
  public string DiscoveryStatus {get=>discoveryStatus;private set{if(discoveryStatus==value)return;discoveryStatus=value;Log("发现状态："+value);Changed();}}
- public string MapSuper {get=>preferences.MapSuper;set{preferences.MapSuper=value;Changed();}}
- public string MapControl {get=>preferences.MapControl;set{preferences.MapControl=value;Changed();}}
- public string MapOption {get=>preferences.MapOption;set{preferences.MapOption=value;Changed();}}
- public string MapShift {get=>preferences.MapShift;set{preferences.MapShift=value;Changed();}}
- public bool InvertVertical {get=>preferences.InvertVertical;set{preferences.InvertVertical=value;Changed();}}
- public bool InvertHorizontal {get=>preferences.InvertHorizontal;set{preferences.InvertHorizontal=value;Changed();}}
- public double VerticalSpeed {get=>preferences.VerticalSpeed;set{preferences.VerticalSpeed=value;Changed();}}
- public double HorizontalSpeed {get=>preferences.HorizontalSpeed;set{preferences.HorizontalSpeed=value;Changed();}}
+ public string MapSuper {get=>preferences.MapSuper;set{if(preferences.MapSuper==value)return;preferences.MapSuper=value;Changed();ScheduleInputApply();}}
+ public string MapControl {get=>preferences.MapControl;set{if(preferences.MapControl==value)return;preferences.MapControl=value;Changed();ScheduleInputApply();}}
+ public string MapOption {get=>preferences.MapOption;set{if(preferences.MapOption==value)return;preferences.MapOption=value;Changed();ScheduleInputApply();}}
+ public string MapShift {get=>preferences.MapShift;set{if(preferences.MapShift==value)return;preferences.MapShift=value;Changed();ScheduleInputApply();}}
+ public bool InvertVertical {get=>preferences.InvertVertical;set{if(preferences.InvertVertical==value)return;preferences.InvertVertical=value;Changed();ScheduleInputApply();}}
+ public bool InvertHorizontal {get=>preferences.InvertHorizontal;set{if(preferences.InvertHorizontal==value)return;preferences.InvertHorizontal=value;Changed();ScheduleInputApply();}}
+ public double VerticalSpeed {get=>preferences.VerticalSpeed;set{if(Math.Abs(preferences.VerticalSpeed-value)<0.0001)return;preferences.VerticalSpeed=value;Changed();ScheduleInputApply();}}
+ public double HorizontalSpeed {get=>preferences.HorizontalSpeed;set{if(Math.Abs(preferences.HorizontalSpeed-value)<0.0001)return;preferences.HorizontalSpeed=value;Changed();ScheduleInputApply();}}
  public bool CanMap=>Server;
  public bool CanScroll=>!Server;
  public string MappingHint=>Server?"只改变另一台电脑收到的按键，本机键盘保持原样。":"按键映射由共享端发送。请在另一台电脑的“键盘与鼠标”中设置。";
@@ -231,7 +233,30 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private string status="准备连接",detail="选择已配对设备后启动连接。";
  public string Status {get=>status;private set{status=value;Changed();}}
  public string Detail {get=>detail;private set{detail=value;Changed();}}
- public string Address => Server?string.Join(" / ",NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up&&n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)).SelectMany(n=>n.GetIPProperties().UnicastAddresses).Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&HotspotPolicy.IsUsableIPv4(a.Address.ToString())).Select(a=>a.Address.ToString())):Host;
+ public string Address => Server ? PreferredServerAddress() : Host;
+ private static string PreferredServerAddress() {
+  var all = NetworkInterface.GetAllNetworkInterfaces()
+   .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))
+   .ToArray();
+  var physical = all.Where(n => !HotspotPolicy.IsVirtualAdapter(n)).ToArray();
+  var source = physical.Length > 0 ? physical : all;
+  var candidates = source.SelectMany(n => {
+   bool hasGw = false;
+   try { hasGw = n.GetIPProperties().GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && HotspotPolicy.IsUsableIPv4(g.Address.ToString())); } catch { }
+   bool isHotspot = (n.Description ?? "").Contains("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase);
+   try {
+    return n.GetIPProperties().UnicastAddresses
+     .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork && HotspotPolicy.IsUsableIPv4(a.Address.ToString()))
+     .Select(a => a.Address.ToString())
+     .Select(ip => (ip, priority: (ip == "192.168.137.1" || isHotspot) ? 0 : (hasGw ? 1 : 2)));
+   } catch { return Array.Empty<(string ip, int priority)>(); }
+  })
+  .OrderBy(x => x.priority)
+  .Select(x => x.ip)
+  .Distinct()
+  .ToArray();
+  return string.Join(" / ", candidates);
+ }
  public void PropertyChangedForAddress()=>Changed(nameof(Address));
  public bool LoginEnabled {
   get { using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"); return key?.GetValue("LinkDesk") is string; }
@@ -255,10 +280,12 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   preferences.HotspotRules ??= new();
   HotspotRules=new ObservableCollection<HotspotRule>(preferences.HotspotRules);
   try{
+   restoringInput=true;
    PrepareIdentity();
    if(!Name(LocalName)){var machine=Regex.Replace(Environment.MachineName,"[^A-Za-z0-9_.-]","-").Trim('-');if(string.IsNullOrEmpty(machine))machine="Windows";LocalName=machine[..Math.Min(100,machine.Length)]+"-"+PeerStore.Pin(LocalFingerprint)![..6];}
    peers=new PeerStore(folder);peers.Migrate(PeerName,Host,Server,CurrentInput());ApplySelected(true);RefreshDevices();Save();
   }catch(Exception e){Log("身份或设备列表准备失败："+e.Message);Detail=e.Message;}
+  finally{restoringInput=false;}
   // Keep an existing enabled login item pointing at the executable after an update/move.
   if(observeSystemEvents)try{using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",true);if(key?.GetValue("LinkDesk") is string)key.SetValue("LinkDesk","\""+Environment.ProcessPath+"\" --background");}catch(Exception e){Log("自启动路径更新失败："+e.Message);}
   initialized=true;
@@ -276,7 +303,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private PeerInput CurrentInput()=>new(){Command=MapSuper,Control=MapControl,Option=MapOption,Shift=MapShift,InvertVertical=InvertVertical,InvertHorizontal=InvertHorizontal,VerticalSpeed=VerticalSpeed,HorizontalSpeed=HorizontalSpeed};
  private void ApplySelected(bool restoreInput) {
   var peer=SelectedDevice;if(peer is null)return;PeerName=peer.Name;Host=peer.Address;
-  if(restoreInput){var input=peer.Input??new PeerInput{Command=peer.Platform=="macOS"?"ctrl":"super",Control=peer.Platform=="macOS"?"super":"ctrl"};MapSuper=input.Command;MapControl=input.Control;MapOption=input.Option;MapShift=input.Shift;InvertVertical=input.InvertVertical;InvertHorizontal=input.InvertHorizontal;VerticalSpeed=input.VerticalSpeed;HorizontalSpeed=input.HorizontalSpeed;}
+  if(restoreInput){restoringInput=true;try{var input=peer.Input??new PeerInput{Command=peer.Platform=="macOS"?"ctrl":"super",Control=peer.Platform=="macOS"?"super":"ctrl"};MapSuper=input.Command;MapControl=input.Control;MapOption=input.Option;MapShift=input.Shift;InvertVertical=input.InvertVertical;InvertHorizontal=input.InvertHorizontal;VerticalSpeed=input.VerticalSpeed;HorizontalSpeed=input.HorizontalSpeed;}finally{restoringInput=false;}}
   Changed(nameof(Address));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));
  }
  private void RefreshDevices(){Devices=new ObservableCollection<PairedDevice>(peers?.Devices??Array.Empty<PairedDevice>());Changed(nameof(Devices));Changed(nameof(SelectedDevice));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));Changed(nameof(CanTemporaryOverride));}
@@ -358,6 +385,17 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private DesktopSnapshot ReadDesktop(){try{return desktopState();}catch{return new(false,"");}}
  private void CancelAutomaticStart(){startup?.Cancel();startup?.Dispose();startup=null;}
  private void CancelHotspotAutoStart(){hotspotAutoStartCts?.Cancel();hotspotAutoStartCts?.Dispose();hotspotAutoStartCts=null;}
+ private void CancelInputApply(){inputApplyCts?.Cancel();inputApplyCts?.Dispose();inputApplyCts=null;}
+ private async void ScheduleInputApply(){
+  if(!initialized||restoringInput||disposed)return;
+  CancelInputApply();
+  var cts=new CancellationTokenSource();
+  inputApplyCts=cts;
+  try{
+   await Task.Delay(350,cts.Token);
+   if(!disposed&&!cts.IsCancellationRequested)SaveAndApply();
+  }catch(OperationCanceledException){}
+ }
  private void NetworkChanged(object? sender,EventArgs e)=>Application.Current.Dispatcher.BeginInvoke(NetworkSignal);
  internal void NetworkSignal(){if(disposed)return;Changed(nameof(Address));if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}RequestRecovery("网络变化");}
  internal void PauseSignal(){suspended=true;recovery.Pause(true);CancelAutomaticStart();CancelHotspotAutoStart();}
@@ -366,11 +404,11 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(e.Mode==PowerModes.Suspend){PauseSignal();Log("系统挂起，已取消排队恢复；保留已有核心。");}
   else if(e.Mode==PowerModes.Resume)ResumeSignal();
  });
- internal void ResumeSignal(){if(disposed)return;suspended=false;recovery.Pause(locked);ApplyPendingSettings();if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}Log("系统恢复：仅检查现有核心，不强制重启。");if(desired)RequestRecovery("电脑唤醒");else if(!HotspotStandby){EvaluateHotspotState("电脑唤醒");BeginAutomaticStart();}}
+ internal void ResumeSignal(){if(disposed)return;suspended=false;recovery.Pause(locked);hotspotMonitor?.RefreshNow();ApplyPendingSettings();if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}Log("系统恢复：仅检查现有核心，不强制重启。");if(desired)RequestRecovery("电脑唤醒");else if(!HotspotStandby){EvaluateHotspotState("电脑唤醒");BeginAutomaticStart();}}
  private void SessionChanged(object sender,SessionSwitchEventArgs e)=>Application.Current.Dispatcher.BeginInvoke(()=>{
   if(disposed)return;
   if(e.Reason==SessionSwitchReason.SessionLock){locked=true;recovery.Pause(true);CancelAutomaticStart();CancelHotspotAutoStart();Log("会话锁定，已暂停排队启动与恢复。");}
-  else if(e.Reason==SessionSwitchReason.SessionUnlock){locked=false;recovery.Pause(suspended);ApplyPendingSettings();if(desired)RequestRecovery("会话解锁");else if(!HotspotStandby){EvaluateHotspotState("会话解锁");BeginAutomaticStart();}}
+  else if(e.Reason==SessionSwitchReason.SessionUnlock){locked=false;recovery.Pause(suspended);hotspotMonitor?.RefreshNow();ApplyPendingSettings();if(desired)RequestRecovery("会话解锁");else if(!HotspotStandby){EvaluateHotspotState("会话解锁");BeginAutomaticStart();}}
  });
  private async Task<bool> ProbeCore() {
   if(pipe?.IsConnected!=true)return false;
@@ -423,7 +461,24 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    WriteConfiguration();Launch();restartPending=false;settingsPending=false;
   }else if(desired&&!disposed){Status="等待桌面或恢复设置就绪";Detail="已正常退出旧核心；桌面可用后再继续，停止可取消。";if(settingsPending)ApplyPendingSettings();}
  }
- public void SaveAndApply(){Save();if(desired){settingsPending=true;ApplyPendingSettings();}}
+ public async void SaveAndApply(){
+  CancelInputApply();
+  Save();
+  if(!desired)return;
+  settingsPending=true;
+  if(recovery.Blocked){
+   if(child is {HasExited:false}&&pipe?.IsConnected==true&&await ProbeCore()){
+    recovery.StartSession();
+    Log("检测到核心仍可响应，已恢复设置热重载。");
+    ApplyPendingSettings();
+   }else{
+    Detail="当前共享已暂停自动恢复，请先点击“停止共享”并重新启动以应用新设置。";
+    Log("设置已保存，但核心处于阻塞状态，等待用户手动重启。");
+   }
+   return;
+  }
+  ApplyPendingSettings();
+ }
  private async void ApplyPendingSettings(){
   var stopped=stopRevision;
   while(!disposed&&desired&&restarting&&stopped==stopRevision)await Task.Delay(50);
@@ -638,6 +693,17 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   Save();
   EvaluateHotspotState("移除热点规则");
  }
+ public void ToggleHotspotRuleLooseMatch(string id){
+  var rule=preferences.HotspotRules.FirstOrDefault(r=>r.Id==id);
+  if(rule is null||rule.IsLocalHotspot)return;
+  rule.MatchBySubnetOnly=!rule.MatchBySubnetOnly;
+  int idx=-1;
+  for(int i=0;i<HotspotRules.Count;i++){if(HotspotRules[i].Id==id){idx=i;break;}}
+  if(idx>=0){HotspotRules.RemoveAt(idx);HotspotRules.Insert(idx,rule);}
+  Save();
+  Log($"已切换热点规则匹配模式：{rule.Label} → {(rule.MatchBySubnetOnly?"宽松(忽略 MAC)":"严格(校验 MAC)")}");
+  EvaluateHotspotState("切换热点匹配方式");
+ }
  public void EnableHotspotTemporaryOverride(){
   HotspotTemporaryOverride=true;
   stoppedManuallyOnCurrentNetwork=false;
@@ -698,5 +764,5 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  }
  private void LogOnDispatcher(string line)=>Application.Current.Dispatcher.BeginInvoke(()=>Log(line));
  private void SendStop(){try{if(pipe?.IsConnected==true){var bytes=Encoding.UTF8.GetBytes("stop\n");pipe.Write(bytes);pipe.Flush();}}catch{}}
- public void Dispose(){if(disposed)return;CancelAutomaticStart();CancelHotspotAutoStart();disposed=true;ResetFailure();desired=false;recovery.StopSession();generation++;discoveryGeneration++;hotspotMonitor?.Dispose();discovery?.Dispose();announcement?.Dispose();if(observeSystemEvents){NetworkChange.NetworkAddressChanged-=NetworkChanged;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;}probe?.TrySetResult(false);SendStop();try{if(child is not null&&!child.HasExited&&!child.WaitForExit(5000))child.Kill();}catch{}session?.Cancel();pipe?.Dispose();child?.Dispose();}
+ public void Dispose(){if(disposed)return;CancelAutomaticStart();CancelHotspotAutoStart();CancelInputApply();disposed=true;ResetFailure();desired=false;recovery.StopSession();generation++;discoveryGeneration++;hotspotMonitor?.Dispose();discovery?.Dispose();announcement?.Dispose();if(observeSystemEvents){NetworkChange.NetworkAddressChanged-=NetworkChanged;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;}probe?.TrySetResult(false);SendStop();try{if(child is not null&&!child.HasExited&&!child.WaitForExit(5000))child.Kill();}catch{}session?.Cancel();pipe?.Dispose();child?.Dispose();}
 }

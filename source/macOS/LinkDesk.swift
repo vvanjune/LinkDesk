@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import ServiceManagement
 import ApplicationServices
 import Darwin
@@ -87,14 +88,18 @@ final class LinkModel: ObservableObject {
     @Published var host = ""
     @Published var server = true
     @Published var layout = "right"
-    @Published var commandMap = "super"
-    @Published var controlMap = "ctrl"
-    @Published var optionMap = "alt"
-    @Published var shiftMap = "shift"
-    @Published var invertVertical = false
-    @Published var invertHorizontal = false
-    @Published var verticalSpeed = 1.0
-    @Published var horizontalSpeed = 1.0
+    @Published var commandMap = "super" { didSet { scheduleInputApply() } }
+    @Published var controlMap = "ctrl" { didSet { scheduleInputApply() } }
+    @Published var optionMap = "alt" { didSet { scheduleInputApply() } }
+    @Published var shiftMap = "shift" { didSet { scheduleInputApply() } }
+    @Published var invertVertical = false { didSet { scheduleInputApply() } }
+    @Published var invertHorizontal = false { didSet { scheduleInputApply() } }
+    @Published var invertTrackpadVertical = false { didSet { scheduleInputApply() } }
+    @Published var invertTrackpadHorizontal = false { didSet { scheduleInputApply() } }
+    @Published var verticalSpeed = 1.0 { didSet { scheduleInputApply() } }
+    @Published var horizontalSpeed = 1.0 { didSet { scheduleInputApply() } }
+    private var restoringInput = false
+    private var inputApplyWork: DispatchWorkItem?
     @Published var running = false
     @Published var connected = false
     @Published var title = "准备连接"
@@ -284,6 +289,7 @@ final class LinkModel: ObservableObject {
         optionMap = d.string(forKey: "optionMap") ?? "alt"
         shiftMap = d.string(forKey: "shiftMap") ?? "shift"
         invertVertical = d.bool(forKey: "invertVertical"); invertHorizontal = d.bool(forKey: "invertHorizontal")
+        invertTrackpadVertical = d.bool(forKey: "invertTrackpadVertical"); invertTrackpadHorizontal = d.bool(forKey: "invertTrackpadHorizontal")
         verticalSpeed = d.object(forKey: "verticalSpeed") as? Double ?? 1
         horizontalSpeed = d.object(forKey: "horizontalSpeed") as? Double ?? 1
         allowDiscovery = d.object(forKey: "allowDiscovery") as? Bool ?? true
@@ -336,7 +342,13 @@ final class LinkModel: ObservableObject {
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.pauseSignal() })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.resumeSignal() })
         workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.displaySleeping = true; self?.cancelAutomaticStart() })
-        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.displaySleeping = false; self?.applyPendingSettings(); if self?.desired == true { self?.scheduleRecovery("屏幕唤醒") } else { self?.beginAutomaticStart() } })
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.displaySleeping = false
+            self.hotspotMonitor?.refreshNow()
+            self.applyPendingSettings()
+            if self.desired { self.scheduleRecovery("屏幕唤醒") } else if !self.hotspotStandby { self.beginAutomaticStart() }
+        })
     }
     func beginAutomaticStart() {
         cancelAutomaticStart()
@@ -352,10 +364,11 @@ final class LinkModel: ObservableObject {
         let work = DispatchWorkItem { check() }; startupWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
     private func cancelAutomaticStart() { startupRevision = UUID(); startupWork?.cancel(); startupWork = nil }
-    private func cancelQueuedRecovery() { cancelAutomaticStart(); hotspotAutoStartWork?.cancel(); hotspotAutoStartWork = nil; recoveryRevision = UUID(); recoveryWork?.cancel() }
+    private func cancelQueuedRecovery() { cancelAutomaticStart(); inputApplyWork?.cancel(); inputApplyWork = nil; hotspotAutoStartWork?.cancel(); hotspotAutoStartWork = nil; recoveryRevision = UUID(); recoveryWork?.cancel() }
     func pauseSignal() { suspended = true; cancelQueuedRecovery() }
     func resumeSignal() {
         suspended = false
+        hotspotMonitor?.refreshNow()
         applyPendingSettings()
         if !hotspotStandby {
             if allowDiscovery && responder == nil { updateDiscovery() }
@@ -426,9 +439,12 @@ final class LinkModel: ObservableObject {
         guard let peer = selectedDevice else { return }
         peerName = peer.name; host = peer.address
         if restoreInput {
+            restoringInput = true
+            defer { restoringInput = false }
             let input = peer.input ?? (peer.platform == "Windows" ? LinkInputSettings.macToWindows : LinkInputSettings())
             commandMap = input.command; controlMap = input.control; optionMap = input.option; shiftMap = input.shift
             invertVertical = input.invertVertical; invertHorizontal = input.invertHorizontal
+            invertTrackpadVertical = input.invertTrackpadVertical; invertTrackpadHorizontal = input.invertTrackpadHorizontal
             verticalSpeed = input.verticalSpeed; horizontalSpeed = input.horizontalSpeed
         }
     }
@@ -533,15 +549,47 @@ final class LinkModel: ObservableObject {
         d.set(commandMap, forKey: "commandMap"); d.set(controlMap, forKey: "controlMap")
         d.set(optionMap, forKey: "optionMap"); d.set(shiftMap, forKey: "shiftMap")
         d.set(invertVertical, forKey: "invertVertical"); d.set(invertHorizontal, forKey: "invertHorizontal")
+        d.set(invertTrackpadVertical, forKey: "invertTrackpadVertical"); d.set(invertTrackpadHorizontal, forKey: "invertTrackpadHorizontal")
         d.set(verticalSpeed, forKey: "verticalSpeed"); d.set(horizontalSpeed, forKey: "horizontalSpeed")
         d.set(switchDelay, forKey: "switchDelay")
         do { try peers?.setInput(inputSettings) } catch { issue = error.localizedDescription }
         updateDiscovery()
     }
     var inputSettings: LinkInputSettings {
-        LinkInputSettings(command: commandMap, control: controlMap, option: optionMap, shift: shiftMap, invertVertical: invertVertical, invertHorizontal: invertHorizontal, verticalSpeed: verticalSpeed, horizontalSpeed: horizontalSpeed)
+        LinkInputSettings(command: commandMap, control: controlMap, option: optionMap, shift: shiftMap, invertVertical: invertVertical, invertHorizontal: invertHorizontal, invertTrackpadVertical: invertTrackpadVertical, invertTrackpadHorizontal: invertTrackpadHorizontal, verticalSpeed: verticalSpeed, horizontalSpeed: horizontalSpeed)
     }
-    func saveAndApply() { save(); if desired { settingsPending = true; applyPendingSettings() } }
+    private func scheduleInputApply() {
+        guard initialized, !restoringInput, !closing else { return }
+        inputApplyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.saveAndApply()
+        }
+        inputApplyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+    func saveAndApply() {
+        inputApplyWork?.cancel(); inputApplyWork = nil
+        save()
+        guard desired else { return }
+        settingsPending = true
+        if recoveryBlocked {
+            if let owned = child, owned.isRunning, coreReady {
+                probeCore { [weak self] responsive in
+                    guard let self = self, self.desired, !self.closing else { return }
+                    if responsive {
+                        self.recoveryBlocked = false
+                        self.applyPendingSettings()
+                    } else {
+                        self.detail = "共享核心暂未响应，请先停止共享后重新启动以应用新设置。"
+                    }
+                }
+            } else {
+                detail = "当前共享已暂停自动恢复，请先停止并重新启动共享以应用新设置。"
+            }
+            return
+        }
+        applyPendingSettings()
+    }
     private func applyPendingSettings() {
         guard desired, settingsPending, !closing, !recoveryBlocked else { return }
         if restarting {
@@ -796,6 +844,13 @@ final class LinkModel: ObservableObject {
         persistHotspotRules()
         evaluateHotspotState(reason: "移除热点规则")
     }
+    func toggleHotspotRuleLooseMatch(_ id: String) {
+        guard let index = hotspotRules.firstIndex(where: { $0.id == id }) else { return }
+        hotspotRules[index].matchBySubnetOnly.toggle()
+        persistHotspotRules()
+        append("已切换热点规则匹配模式：\(hotspotRules[index].label) → \(hotspotRules[index].matchBySubnetOnly ? "宽松(忽略 MAC)" : "严格(校验 MAC)")")
+        evaluateHotspotState(reason: "切换热点匹配方式")
+    }
     func enableHotspotTemporaryOverride() {
         hotspotTemporaryOverride = true
         stoppedManuallyOnCurrentNetwork = false
@@ -937,13 +992,55 @@ final class LinkModel: ObservableObject {
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     weak var model: LinkModel?
     var item: NSStatusItem?
+    private var cancellables: Set<AnyCancellable> = []
     private let statusMenuItem = NSMenuItem(title: "状态：准备连接", action: nil, keyEquivalent: "")
     private let toggleMenuItem = NSMenuItem(title: "启动共享", action: #selector(toggleSharing), keyEquivalent: "")
     private let overrideMenuItem = NSMenuItem(title: "临时开启共享", action: #selector(temporaryOverride), keyEquivalent: "")
+    func attach(model: LinkModel) {
+        guard self.model !== model else { return }
+        self.model = model
+        cancellables.removeAll()
+        Publishers.CombineLatest3(model.$connected, model.$running, model.$hotspotStandby)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] connected, running, standby in
+                self?.updateStatusIcon(connected: connected, running: running, standby: standby)
+            }
+            .store(in: &cancellables)
+        updateStatusIcon(connected: model.connected, running: model.running, standby: model.hotspotStandby)
+    }
+    private func updateStatusIcon(connected: Bool, running: Bool, standby: Bool) {
+        guard let button = item?.button else { return }
+        let symbolName: String
+        let tooltip: String
+        let dimmed: Bool
+        if standby {
+            symbolName = "moon.zzz.fill"
+            tooltip = "LinkDesk · 低占用待机中"
+            dimmed = true
+        } else if connected {
+            symbolName = "rectangle.connected.to.line.below"
+            tooltip = "LinkDesk · 两台电脑已连接"
+            dimmed = false
+        } else if running {
+            symbolName = "dot.radiowaves.left.and.right"
+            tooltip = "LinkDesk · 等待连接"
+            dimmed = false
+        } else {
+            symbolName = "rectangle.connected.to.line.below"
+            tooltip = "LinkDesk · 已停止"
+            dimmed = true
+        }
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip)
+        button.appearsDisabled = dimmed
+        button.toolTip = tooltip
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let url = Bundle.main.url(forResource: "LinkDesk", withExtension: "icns"), let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item?.button?.image = NSImage(systemSymbolName: "rectangle.connected.to.line.below", accessibilityDescription: "LinkDesk")
+        if let model = model {
+            updateStatusIcon(connected: model.connected, running: model.running, standby: model.hotspotStandby)
+        }
         let menu = NSMenu()
         menu.delegate = self
         statusMenuItem.isEnabled = false
@@ -996,7 +1093,7 @@ struct WindowHook: NSViewRepresentable {
     @StateObject var model = LinkModel()
     var body: some Scene {
         Window("LinkDesk", id: "main") {
-            RootView(model: model).background(WindowHook(delegate: delegate)).onAppear { delegate.model = model; model.beginAutomaticStart() }
+            RootView(model: model).background(WindowHook(delegate: delegate)).onAppear { delegate.attach(model: model); model.beginAutomaticStart() }
                 .alert("需要处理", isPresented: Binding(get: { model.issue != nil }, set: { if !$0 { model.issue = nil } })) {
                     if model.issue?.contains("设备控制") == true || model.issue?.contains("辅助功能") == true { Button("打开系统设置") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!); model.issue = nil } }
                     Button("知道了") { model.issue = nil }
@@ -1076,11 +1173,7 @@ struct RootView: View {
                     Text("当前处于临时开启状态，下次切换网络后将自动恢复热点策略。").font(.caption).foregroundStyle(.secondary)
                 }.padding(10).background(paper, in: RoundedRectangle(cornerRadius: 12))
             }
-            HStack(spacing: 24) {
-                computer(model.localName, model.server ? "共享键鼠 · 本机" : "接收键鼠 · 本机", "laptopcomputer")
-                Image(systemName: model.layout == "up" || model.layout == "down" ? "arrow.up.arrow.down" : "arrow.left.arrow.right").font(.title2).foregroundStyle(accent)
-                computer(model.selectedLabel, model.selectedDevice?.platformLabel ?? "先选择配对设备", model.selectedDevice?.platform == "macOS" ? "laptopcomputer" : "desktopcomputer")
-            }.padding(.vertical, 16)
+            ScreenArrangementCanvas(model: model)
             Divider()
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
@@ -1092,28 +1185,23 @@ struct RootView: View {
                 Button(model.running ? "停止共享" : "启动共享") { model.running ? model.stop() : model.start() }.buttonStyle(.borderedProminent).tint(accent).controlSize(.large)
             }
             Divider().padding(.top, 4)
-            Text("本机指纹 · 首次配对时供另一台电脑核对").font(.caption).foregroundStyle(.secondary)
-            Text(model.localFingerprint).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-        }.padding(26).background(.white, in: RoundedRectangle(cornerRadius: 22))
-        VStack(alignment: .leading, spacing: 14) {
-            Label("连接方式", systemImage: "arrow.triangle.branch").font(.headline)
-            HStack {
-                Text("另一台电脑在本机的")
-                Picker("位置", selection: $model.layout) { Text("右侧").tag("right"); Text("左侧").tag("left"); Text("上方").tag("up"); Text("下方").tag("down") }.labelsHidden().frame(width: 100).disabled(!model.server).onChange(of: model.layout) { _ in model.saveAndApply() }
-                Spacer(); Button("选择配对设备") { model.tab = "devices" }.buttonStyle(.borderless)
-            }
-            HStack {
-                Text("切换方式")
+            HStack(spacing: 12) {
+                Text("切换方式").font(.caption).foregroundStyle(.secondary)
                 Picker("切换方式", selection: $model.switchDelay) {
                     Text("立即切换").tag(0)
                     Text("停留 250 毫秒").tag(250)
                     Text("停留 500 毫秒").tag(500)
                     Text("停留 1 秒").tag(1000)
-                }.labelsHidden().frame(width: 140).disabled(!model.server).onChange(of: model.switchDelay) { _ in model.saveAndApply() }
+                }.labelsHidden().frame(width: 145).disabled(!model.server).onChange(of: model.switchDelay) { _ in model.saveAndApply() }
+                Text(model.server ? "指针移到对方屏幕边缘时切换，选择“停留”可防误触。" : "位置与切换方式由共享键鼠的电脑设置。")
+                    .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
+                Button("选择配对设备") { model.tab = "devices" }.buttonStyle(.borderless)
             }
-            Text(model.server ? "指针移出对应屏幕边缘时切换，键盘会跟随。选择“停留”可避免指针擦边时误切换；保存后自动应用。" : "接收端的屏幕位置与切换方式由共享键鼠的电脑设置。") .font(.caption).foregroundStyle(.secondary)
-        }.padding(22).background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+            Divider()
+            Text("本机指纹 · 首次配对时供另一台电脑核对").font(.caption).foregroundStyle(.secondary)
+            Text(model.localFingerprint).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }.padding(26).background(.white, in: RoundedRectangle(cornerRadius: 22))
         Label(model.discoveryStatus, systemImage: "antenna.radiowaves.left.and.right").font(.caption).foregroundStyle(.secondary)
     }
     func computer(_ name: String, _ subtitle: String, _ symbol: String) -> some View {
@@ -1217,9 +1305,16 @@ struct RootView: View {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(model.hotspotRules) { rule in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rule.label).font(.subheadline.weight(.medium))
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(rule.label).font(.subheadline.weight(.medium))
+                                    Text(rule.matchBySubnetOnly ? "宽松 · 忽略 MAC 变化" : "严格 · 校验网关 MAC")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 7).padding(.vertical, 2)
+                                        .background((rule.matchBySubnetOnly ? accent : Color.gray).opacity(0.12), in: Capsule())
+                                        .foregroundStyle(rule.matchBySubnetOnly ? accent : .secondary)
+                                }
                                 Text([
                                     rule.subnetCIDR.map { "网段 \($0)" },
                                     rule.gatewayIP.map { "网关 \($0)" },
@@ -1229,6 +1324,8 @@ struct RootView: View {
                                 .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Button(rule.matchBySubnetOnly ? "严格 MAC" : "忽略 MAC") { model.toggleHotspotRuleLooseMatch(rule.id) }
+                                .buttonStyle(.bordered).controlSize(.small)
                             Button("删除") { model.removeHotspotRule(rule.id) }.buttonStyle(.borderless).foregroundStyle(.secondary)
                         }.padding(10).background(paper, in: RoundedRectangle(cornerRadius: 10))
                     }
@@ -1275,6 +1372,14 @@ struct RootView: View {
             }.disabled(!model.server)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
         VStack(alignment: .leading, spacing: 18) {
+            Text("共享给另一台电脑时的触控板滚动").font(.headline)
+            Text(model.server ? "当 Mac 同时使用外接鼠标（如 Mos）和内置触控板时，可单独反转 Mac 触控板发往 Windows 的滚动方向，不影响外接鼠标滚轮与 Mac 本机。" : "此项由共享键鼠端的 Mac 设置。").font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 18) {
+                settingRow("反转远程触控板纵向滚动", "Mac 触控板上下滑动在对方电脑反向时开启（不影响外接鼠标）。", $model.invertTrackpadVertical)
+                settingRow("反转远程触控板横向滚动", "Mac 触控板左右滑动在对方电脑反向时开启。", $model.invertTrackpadHorizontal)
+            }.disabled(!model.server)
+        }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
+        VStack(alignment: .leading, spacing: 18) {
             Text("接收键鼠时的滚动").font(.headline)
             Text(model.server ? "接收端的滚动方向与速度，请在另一台电脑的“键盘与鼠标”设置。" : "仅调整这台 Mac 收到的远程滚动，不修改本机鼠标或 Mos。") .font(.callout).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 18) {
@@ -1285,7 +1390,7 @@ struct RootView: View {
                 Button("恢复滚动默认值") { model.invertVertical = false; model.invertHorizontal = false; model.verticalSpeed = 1; model.horizontalSpeed = 1 }.buttonStyle(.bordered)
             }.disabled(model.server)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
-        HStack { Text(model.running ? "保存后将自动重新加载共享连接。" : "保存后，下次启动共享生效。") .font(.caption).foregroundStyle(.secondary); Spacer(); Button("保存键鼠设置") { model.saveAndApply() }.buttonStyle(.borderedProminent).tint(accent) }
+        HStack { Text(model.running ? "修改后会自动保存并重新加载共享连接。" : "修改后会自动保存，下次启动共享生效。") .font(.caption).foregroundStyle(.secondary); Spacer(); Button("立即保存并应用") { model.saveAndApply() }.buttonStyle(.borderedProminent).tint(accent) }
     }
     func modifierRow(_ label: String, _ value: Binding<String>) -> some View {
         HStack(spacing: 8) {
@@ -1305,5 +1410,208 @@ struct RootView: View {
             HStack { Text("最近 300 条记录").font(.headline); Spacer(); Button("复制日志") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.logs.joined(separator: "\n"), forType: .string) }; Button("清空显示") { model.logs.removeAll() } }
             Text(model.logs.isEmpty ? "还没有连接记录。启动共享后，这里会显示日志。" : model.logs.joined(separator: "\n")).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, minHeight: 360, alignment: .topLeading)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
+    }
+}
+
+private final class CanvasDragState: ObservableObject {
+    @Published var dragOffset: CGSize = .zero
+    @Published var hoverLayout: String?
+    @Published var dragging = false
+}
+
+struct ScreenArrangementCanvas: View {
+    @ObservedObject var model: LinkModel
+    @StateObject private var dragState = CanvasDragState()
+
+    private let cardSize = CGSize(width: 176, height: 78)
+
+    private var activeLayout: String {
+        ["up", "down", "left", "right"].contains(model.layout) ? model.layout : "right"
+    }
+
+    private func centerPoint(for layout: String, in size: CGSize) -> CGPoint {
+        let cx = size.width / 2
+        let cy = size.height / 2
+        let dx = min(max(cardSize.width + 44, size.width * 0.30), size.width / 2 - cardSize.width / 2 - 12)
+        let dy: CGFloat = 92
+        switch layout {
+        case "up": return CGPoint(x: cx, y: cy - dy)
+        case "down": return CGPoint(x: cx, y: cy + dy)
+        case "left": return CGPoint(x: cx - dx, y: cy)
+        case "right": return CGPoint(x: cx + dx, y: cy)
+        default: return CGPoint(x: cx + dx, y: cy)
+        }
+    }
+
+    private func nearestLayout(for point: CGPoint, in size: CGSize) -> String {
+        let vx = point.x - size.width / 2
+        let vy = point.y - size.height / 2
+        if abs(vx) >= abs(vy) {
+            return vx >= 0 ? "right" : "left"
+        }
+        return vy >= 0 ? "down" : "up"
+    }
+
+    private func slotTitle(_ layout: String) -> String {
+        switch layout {
+        case "up": return "上方"
+        case "down": return "下方"
+        case "left": return "左侧"
+        default: return "右侧"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GeometryReader { geo in
+                let size = geo.size
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let peerBase = centerPoint(for: activeLayout, in: size)
+                let peerPos = CGPoint(x: peerBase.x + dragState.dragOffset.width, y: peerBase.y + dragState.dragOffset.height)
+                let targetLayout = dragState.hoverLayout ?? activeLayout
+                let arrowPos = CGPoint(x: (center.x + peerPos.x) / 2, y: (center.y + peerPos.y) / 2)
+                let arrowName = (targetLayout == "up" || targetLayout == "down") ? "arrow.up.arrow.down" : "arrow.left.arrow.right"
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(paper)
+
+                    ForEach(["up", "down", "left", "right"], id: \.self) { dir in
+                        let slotPos = centerPoint(for: dir, in: size)
+                        let isHighlighted = dragState.hoverLayout == dir && dir != activeLayout
+                        if dir != activeLayout || dragState.dragging {
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(
+                                    isHighlighted ? accent : Color.gray.opacity(model.server ? 0.30 : 0.14),
+                                    style: StrokeStyle(lineWidth: isHighlighted ? 2 : 1.2, dash: isHighlighted ? [] : [5, 4])
+                                )
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .fill(isHighlighted ? accent.opacity(0.10) : Color.white.opacity(0.35))
+                                )
+                                .overlay {
+                                    Text(model.server ? "放到\(slotTitle(dir))" : slotTitle(dir))
+                                        .font(.caption2.weight(isHighlighted ? .semibold : .regular))
+                                        .foregroundStyle(isHighlighted ? accent : .secondary)
+                                }
+                                .frame(width: cardSize.width, height: cardSize.height)
+                                .position(slotPos)
+                                .onTapGesture {
+                                    guard model.server, model.layout != dir else { return }
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                        model.layout = dir
+                                    }
+                                    model.saveAndApply()
+                                }
+                        }
+                    }
+
+                    Image(systemName: arrowName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(6)
+                        .background(Circle().fill(.white.opacity(0.92)))
+                        .position(arrowPos)
+
+                    // 本机固定中心卡片
+                    HStack(spacing: 10) {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.localName)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(model.server ? "本机 · 共享键鼠" : "本机 · 接收键鼠")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(width: cardSize.width, height: cardSize.height)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(.white)
+                            .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(accent.opacity(0.25), lineWidth: 1)
+                    )
+                    .position(center)
+
+                    // 可拖拽的另一台电脑卡片
+                    HStack(spacing: 10) {
+                        Image(systemName: model.selectedDevice?.platform == "macOS" ? "laptopcomputer" : "desktopcomputer")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(ink.opacity(0.85))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.selectedLabel)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text((model.selectedDevice?.platformLabel ?? "未选设备") + " · 在\(slotTitle(activeLayout))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        if model.server {
+                            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(width: cardSize.width, height: cardSize.height)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(.white)
+                            .shadow(color: .black.opacity(dragState.dragging ? 0.14 : 0.06), radius: dragState.dragging ? 10 : 6, y: dragState.dragging ? 4 : 2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(dragState.dragging ? accent : Color.gray.opacity(0.18), lineWidth: dragState.dragging ? 1.8 : 1)
+                    )
+                    .scaleEffect(dragState.dragging ? 1.03 : 1.0)
+                    .position(peerPos)
+                    .gesture(
+                        DragGesture(minimumDistance: 3)
+                            .onChanged { value in
+                                guard model.server else { return }
+                                dragState.dragging = true
+                                dragState.dragOffset = value.translation
+                                let currentPoint = CGPoint(x: peerBase.x + value.translation.width, y: peerBase.y + value.translation.height)
+                                dragState.hoverLayout = nearestLayout(for: currentPoint, in: size)
+                            }
+                            .onEnded { value in
+                                guard model.server else { return }
+                                let finalPoint = CGPoint(x: peerBase.x + value.translation.width, y: peerBase.y + value.translation.height)
+                                let nextLayout = nearestLayout(for: finalPoint, in: size)
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    dragState.dragging = false
+                                    dragState.dragOffset = .zero
+                                    dragState.hoverLayout = nil
+                                    if model.layout != nextLayout {
+                                        model.layout = nextLayout
+                                    }
+                                }
+                                model.saveAndApply()
+                            }
+                    )
+                }
+            }
+            .frame(height: 278)
+
+            HStack {
+                Text(model.server
+                     ? "按住另一台电脑拖动到本机的上、下、左、右即可切换跨屏方向（或直接点击虚线框），修改后自动应用。"
+                     : "当前为接收端：另一台电脑在本机\(slotTitle(activeLayout))（由共享键鼠的电脑设置）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
     }
 }

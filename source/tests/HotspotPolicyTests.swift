@@ -32,9 +32,11 @@ import CryptoKit
             activeSubnets: ["192.168.137.0/24"]
         )
         let rule = HotspotPolicy.makeRule(from: hotspotSnap)!
+        // 192.168.137.0/24 默认启用宽松网段匹配（防台式机热点 MAC 变化）
+        precondition(rule.matchBySubnetOnly)
         precondition(HotspotPolicy.matches(rule: rule, snapshot: hotspotSnap))
 
-        // 相同网段和网关 IP 但明确不同网关 MAC -> 拒绝误匹配
+        // 相同网段和网关 IP 但网关 MAC 改变：宽松模式仍匹配，切回严格模式后拒绝误匹配
         let spoofedSameSubnet = NetworkSnapshot(
             primaryInterface: "en0",
             localIP: "192.168.137.22",
@@ -44,7 +46,23 @@ import CryptoKit
             ssid: "OTHER-NET",
             activeSubnets: ["192.168.137.0/24"]
         )
-        precondition(!HotspotPolicy.matches(rule: rule, snapshot: spoofedSameSubnet))
+        precondition(HotspotPolicy.matches(rule: rule, snapshot: spoofedSameSubnet))
+        var strictRule = rule
+        strictRule.matchBySubnetOnly = false
+        precondition(!HotspotPolicy.matches(rule: strictRule, snapshot: spoofedSameSubnet))
+
+        // 普通网段默认采用严格网关 MAC 匹配
+        let normalRouterSnap = NetworkSnapshot(
+            primaryInterface: "en0",
+            localIP: "192.168.50.10",
+            subnetCIDR: "192.168.50.0/24",
+            gatewayIP: "192.168.50.1",
+            gatewayMac: "11:22:33:44:55:66",
+            ssid: "HomeWiFi",
+            activeSubnets: ["192.168.50.0/24"]
+        )
+        let normalRule = HotspotPolicy.makeRule(from: normalRouterSnap)!
+        precondition(!normalRule.matchBySubnetOnly)
 
         // 办公网不同网段 -> 进入待机
         let officeSnap = NetworkSnapshot(

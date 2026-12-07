@@ -17,6 +17,10 @@ public sealed class HotspotRule {
  public string? SubnetCIDR { get; set; }
  public string? InterfaceName { get; set; }
  public bool IsLocalHotspot { get; set; }
+ public bool MatchBySubnetOnly { get; set; }
+ public string MatchModeLabel => IsLocalHotspot ? "本机移动热点" : (MatchBySubnetOnly ? "宽松 · 忽略 MAC 变化" : "严格 · 校验网关 MAC");
+ public string ToggleMatchModeText => MatchBySubnetOnly ? "改用严格 MAC" : "忽略 MAC";
+ public bool CanToggleMatchMode => !IsLocalHotspot;
  public string Summary {
   get {
    var parts = new List<string>();
@@ -124,6 +128,18 @@ public static class HotspotPolicy {
   return desc.Contains("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase) && IsUsableIPv4(ip);
  }
 
+ public static bool IsVirtualAdapter(NetworkInterface adapter) {
+  var name = adapter.Name ?? "";
+  var desc = adapter.Description ?? "";
+  if (desc.Contains("Wi-Fi Direct Virtual Adapter", StringComparison.OrdinalIgnoreCase)) return false;
+  string[] keywords = {
+   "hyper-v", "vethernet", "vmware", "virtualbox", "vbox", "wsl", "docker",
+   "tailscale", "zerotier", "wintun", "wireguard", "clash", "mihomo", "sing-box",
+   "tap-windows", "npcap", "bluetooth", "teredo", "isatap"
+  };
+  return keywords.Any(k => name.Contains(k, StringComparison.OrdinalIgnoreCase) || desc.Contains(k, StringComparison.OrdinalIgnoreCase));
+ }
+
  public static HotspotRule? MakeRule(NetworkSnapshot snapshot) {
   if (!snapshot.HasUsableNetwork) return null;
   if (snapshot.HasLocalMobileHotspot) {
@@ -144,6 +160,7 @@ public static class HotspotPolicy {
   if (cidr is not null) labelParts.Add("热点 " + cidr);
   else if (gw is not null) labelParts.Add("网关 " + gw);
   if (mac is not null) labelParts.Add("MAC " + mac[^8..].ToUpperInvariant());
+  var isWindowsHotspot = cidr == "192.168.137.0/24" || gw == "192.168.137.1";
   return new HotspotRule {
    Id = Guid.NewGuid().ToString("D"),
    Label = string.Join(" · ", labelParts),
@@ -151,7 +168,8 @@ public static class HotspotPolicy {
    GatewayIP = gw,
    SubnetCIDR = cidr,
    InterfaceName = iface,
-   IsLocalHotspot = false
+   IsLocalHotspot = false,
+   MatchBySubnetOnly = isWindowsHotspot
   };
  }
 
@@ -178,7 +196,7 @@ public static class HotspotPolicy {
   }
   var ruleMac = NormalizeMac(rule.GatewayMac);
   var snapMac = NormalizeMac(snapshot.GatewayMac);
-  if (ruleMac is not null && snapMac is not null) {
+  if (!rule.MatchBySubnetOnly && ruleMac is not null && snapMac is not null) {
    return ruleMac == snapMac;
   }
   if (!string.IsNullOrWhiteSpace(rule.SubnetCIDR)) {
@@ -190,7 +208,7 @@ public static class HotspotPolicy {
     return true;
    }
   }
-  if (ruleMac is null && string.IsNullOrWhiteSpace(rule.SubnetCIDR) && !string.IsNullOrWhiteSpace(rule.GatewayIP)) {
+  if ((rule.MatchBySubnetOnly || ruleMac is null) && string.IsNullOrWhiteSpace(rule.SubnetCIDR) && !string.IsNullOrWhiteSpace(rule.GatewayIP)) {
    return snapshot.GatewayIP == rule.GatewayIP;
   }
   return false;
@@ -255,6 +273,7 @@ public sealed class HotspotMonitor : IDisposable {
    foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces()) {
     if (adapter.OperationalStatus != OperationalStatus.Up) continue;
     if (adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+    if (HotspotPolicy.IsVirtualAdapter(adapter)) continue;
     IPInterfaceProperties props;
     try { props = adapter.GetIPProperties(); } catch { continue; }
     var gw = props.GatewayAddresses
