@@ -26,7 +26,7 @@ final class CoreChannel {
             withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
             address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
             var descriptor: Int32 = -1
-            for _ in 0..<20 {
+            for _ in 0..<32 {
                 self.lock.lock(); let cancelled = self.stopped; self.lock.unlock(); if cancelled { return }
                 let candidate = socket(AF_UNIX, SOCK_STREAM, 0); guard candidate >= 0 else { return }
                 let result = withUnsafePointer(to: &address) {
@@ -35,7 +35,11 @@ final class CoreChannel {
                 if result == 0 { descriptor = candidate; break }
                 Darwin.close(candidate); usleep(250_000)
             }
-            guard descriptor >= 0 else { return }
+            guard descriptor >= 0 else {
+                self.lock.lock(); let report = !self.stopped; self.lock.unlock()
+                if report { DispatchQueue.main.async { onClosed() } }
+                return
+            }
             var one: Int32 = 1
             setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             self.lock.lock()
@@ -140,6 +144,29 @@ final class LinkModel: ObservableObject {
     private let hasDeviceControl: () -> Bool
     private let desktopState: () -> MacDesktopSnapshot
     private let foreignCore: (() -> Bool)?
+    private static let logDateFormatter = ISO8601DateFormatter()
+    @Published var hotspotAutoEnabled = false {
+        didSet {
+            defaults.set(hotspotAutoEnabled, forKey: "hotspotAutoEnabled")
+            if !hotspotAutoEnabled {
+                hotspotTemporaryOverride = false
+                stoppedManuallyOnCurrentNetwork = false
+            }
+            evaluateHotspotState(reason: "热点开关变更")
+        }
+    }
+    @Published var hotspotRules: [HotspotRule] = []
+    @Published var hotspotTemporaryOverride = false
+    @Published var hotspotStandby = false
+    @Published var currentNetwork = NetworkSnapshot.empty
+    @Published var hotspotStatusText = "未启用热点自动启停"
+    private var hotspotMonitor: HotspotMonitor?
+    private var hotspotAutoStartWork: DispatchWorkItem?
+    private var hotspotAutoStartDelay: TimeInterval = 1.5
+    private var lastHotspotReloadAt = Date.distantPast
+    private var failureReloadTriggered = false
+    private var lastNetworkIdentityKey = ""
+    private var stoppedManuallyOnCurrentNetwork = false
     private let failureNotice: TimeInterval
     private let failureEscalate: TimeInterval
     private var failingSince: Date?
@@ -148,7 +175,7 @@ final class LinkModel: ObservableObject {
     private var failureEscalated = false
     private var failureRevision = UUID()
     private(set) var failureRefreshes = 0
-    private func resetFailure() { connectionFailure = ""; refusalDetail = ""; failingSince = nil; failureCount = 0; failureEscalated = false; lastRefreshAt = .distantPast; failureRevision = UUID() }
+    private func resetFailure() { connectionFailure = ""; refusalDetail = ""; failingSince = nil; failureCount = 0; failureEscalated = false; failureReloadTriggered = false; lastRefreshAt = .distantPast; failureRevision = UUID() }
     private func connectionRecovered() {
         if let since = failingSince { let seconds = Int(Date().timeIntervalSince(since)); append("连接恢复，本次中断 \(seconds / 60) 分 \(seconds % 60) 秒") }
         resetFailure()
@@ -156,22 +183,32 @@ final class LinkModel: ObservableObject {
     private func observeConnectionOutput(_ line: String) -> Bool {
         guard desired, !closing, !server else { return false }
         let lower = line.lowercased()
-        if lower.contains("connected to secure socket") { if connected || !refusalDetail.isEmpty { return false }; title = "正在确认共享连接"; detail = "加密通道已建立，等待共享会话确认。"; return false }
+        if lower.contains("connected to secure socket") { if connected || !refusalDetail.isEmpty { return false }; updateDisplay(title: "正在确认共享连接", detail: "加密通道已建立，等待共享会话确认。"); return false }
         guard lower.contains("failed to connect to server") || lower.contains("server is dead") else { return false }
         connectionFailure = lower.contains("refused") ? "当前地址的连接被拒绝，请确认对端已启动共享并允许局域网访问。" : lower.contains("timed out") ? "连接超时，尚不能判断是对端未就绪、网络隔离还是防火墙阻断。" : lower.contains("server is dead") ? "与共享端的连接已中断，正在等待重新连接。" : "暂时无法建立连接，请确认地址和对端共享状态。"
         connected = false; failureCount += 1
-        if failingSince == nil { title = "正在重连所选设备"; detail = "当前地址：" + host; failingSince = Date(); append("连接失败开始：" + host); failureRevision = UUID(); watchFailure(failureRevision) }
+        if failingSince == nil { updateDisplay(title: "正在重连所选设备", detail: "当前地址：" + host); failingSince = Date(); failureReloadTriggered = false; append("连接失败开始：" + host); failureRevision = UUID(); watchFailure(failureRevision) }
         return true
+    }
+    private func updateDisplay(title newTitle: String, detail newDetail: String) {
+        if title != newTitle { title = newTitle }
+        if detail != newDetail { detail = newDetail }
     }
     private func watchFailure(_ revision: UUID) {
         guard revision == failureRevision, let since = failingSince, desired, !closing, !server else { return }
         if running && !restarting && !suspended && !recoveryBlocked {
             let now = Date(); let elapsed = now.timeIntervalSince(since)
             if autoConnect && elapsed >= failureNotice && now.timeIntervalSince(lastRefreshAt) >= 15 { lastRefreshAt = now; failureRefreshes += 1; browser?.refresh() }
+            if autoConnect && !failureReloadTriggered && elapsed >= max(failureNotice, 25) && now.timeIntervalSince(lastHotspotReloadAt) >= 25 && !addresses.isEmpty && desktopReady && coreReady {
+                failureReloadTriggered = true
+                lastHotspotReloadAt = now
+                append("连续重连超过 \(Int(elapsed)) 秒未成功，安全重建连接核心。")
+                reloadCore(reason: "连接持续失败，重新建立连接", automatic: true)
+            }
             if elapsed >= failureEscalate && !failureEscalated { failureEscalated = true; append("连接失败持续：" + host + "；请检查对端共享与网络。") }
             showConnectionFailure()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.watchFailure(revision) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.watchFailure(revision) }
     }
     var connectionDiagnosis: String {
         let found: String
@@ -182,10 +219,10 @@ final class LinkModel: ObservableObject {
     }
     private func showConnectionFailure() {
         guard desired, !connected, !restarting, !recoveryBlocked else { return }
-        if !refusalDetail.isEmpty { title = "连接被拒绝"; detail = refusalDetail; return }
+        if !refusalDetail.isEmpty { updateDisplay(title: "连接被拒绝", detail: refusalDetail); return }
         guard let since = failingSince else { return }
-        title = failureEscalated ? "无法连接所选设备" : Date().timeIntervalSince(since) >= failureNotice ? (autoConnect && allowDiscovery ? "正在重新查找所选设备" : "正在等待重新连接") : "正在重连所选设备"
-        detail = connectionDiagnosis
+        let newTitle = failureEscalated ? "无法连接所选设备" : Date().timeIntervalSince(since) >= failureNotice ? (autoConnect && allowDiscovery ? "正在重新查找所选设备" : "正在等待重新连接") : "正在重连所选设备"
+        updateDisplay(title: newTitle, detail: connectionDiagnosis)
     }
     private let recoveryDelay: TimeInterval
     private let ipcPath: String?
@@ -216,10 +253,12 @@ final class LinkModel: ObservableObject {
     private var partial = ""
     private var coreReady = false
     private var handledFingerprints = Set<String>()
+    private var initialized = false
     let settingsDir: URL
     let engine: URL
-    init(defaults: UserDefaults = .standard, profile: URL? = nil, engine: URL? = nil, observeSystemEvents: Bool = true, hasDeviceControl: @escaping () -> Bool = { AXIsProcessTrusted() }, desktopState: @escaping () -> MacDesktopSnapshot = MacDesktopState.read, foreignCore: (() -> Bool)? = nil, recoveryDelay: TimeInterval = 10, ipcPath: String? = nil, failureNotice: TimeInterval = 30, failureEscalate: TimeInterval = 60) {
+    init(defaults: UserDefaults = .standard, profile: URL? = nil, engine: URL? = nil, observeSystemEvents: Bool = true, hasDeviceControl: @escaping () -> Bool = { AXIsProcessTrusted() }, desktopState: @escaping () -> MacDesktopSnapshot = MacDesktopState.read, foreignCore: (() -> Bool)? = nil, recoveryDelay: TimeInterval = 10, ipcPath: String? = nil, failureNotice: TimeInterval = 30, failureEscalate: TimeInterval = 60, hotspotAutoStartDelay: TimeInterval = 1.5) {
         self.failureNotice = failureNotice; self.failureEscalate = failureEscalate
+        self.hotspotAutoStartDelay = hotspotAutoStartDelay
         self.defaults = defaults; self.settingsDir = profile ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LinkDesk")
         self.engine = engine ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/deskflow-core")
         self.observeSystemEvents = observeSystemEvents; self.hasDeviceControl = hasDeviceControl; self.desktopState = desktopState; self.foreignCore = foreignCore; self.recoveryDelay = recoveryDelay; self.ipcPath = ipcPath
@@ -230,6 +269,11 @@ final class LinkModel: ObservableObject {
         wakeDisplayOnRemoteInput = d.bool(forKey: "wakeDisplayOnRemoteInput")
         switchDelay = d.integer(forKey: "switchDelay")
         lastSessionRequested = d.bool(forKey: "lastSessionRequested")
+        if let rawRules = d.data(forKey: "hotspotRules"),
+           let decoded = try? JSONDecoder().decode([HotspotRule].self, from: rawRules) {
+            hotspotRules = decoded
+        }
+        hotspotAutoEnabled = d.bool(forKey: "hotspotAutoEnabled")
         localName = d.string(forKey: "localName") ?? localName
         peerName = d.string(forKey: "peerName") ?? peerName
         host = d.string(forKey: "host") ?? host
@@ -253,7 +297,19 @@ final class LinkModel: ObservableObject {
             try catalog.migrate(name: peerName, address: host, server: server, input: inputSettings)
             peers = catalog; applySelected(restoreInput: true); refreshDevices(); save()
         } catch { append("身份或设备列表准备失败：" + error.localizedDescription); detail = error.localizedDescription }
-        if observeSystemEvents { syncLogin(); watchNetwork() }
+        initialized = true
+        if observeSystemEvents {
+            syncLogin()
+            watchNetwork()
+            let monitor = HotspotMonitor { [weak self] snapshot in
+                self?.applyNetworkSnapshot(snapshot)
+            }
+            hotspotMonitor = monitor
+            monitor.start()
+        } else {
+            currentNetwork = NetworkSnapshot.empty
+            evaluateHotspotState(reason: "初始化")
+        }
         refreshAddresses(); updateDiscovery()
         append("启动应用与自动开始共享已分开；不继承旧版自动启动行为。")
     }
@@ -284,11 +340,11 @@ final class LinkModel: ObservableObject {
     }
     func beginAutomaticStart() {
         cancelAutomaticStart()
-        guard !closing, autoStartOnLaunch, lastSessionRequested, !running, !desired else { return }
+        guard !closing, autoStartOnLaunch, lastSessionRequested, !running, !desired, !hotspotStandby else { return }
         let revision = startupRevision; var stability = MacDesktopStability()
         title = "等待桌面准备就绪"; detail = "登录桌面和显示路径稳定后恢复共享；停止可取消。"
         func check() {
-            guard !self.closing, self.startupRevision == revision, self.autoStartOnLaunch, self.lastSessionRequested, !self.running else { return }
+            guard !self.closing, self.startupRevision == revision, self.autoStartOnLaunch, self.lastSessionRequested, !self.running, !self.hotspotStandby else { return }
             let snapshot = self.desktopState()
             if !self.suspended && !self.displaySleeping && self.hasDeviceControl() && stability.observe(snapshot, at: Date()) { self.start(); return }
             let work = DispatchWorkItem { check() }; self.startupWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
@@ -296,10 +352,27 @@ final class LinkModel: ObservableObject {
         let work = DispatchWorkItem { check() }; startupWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
     private func cancelAutomaticStart() { startupRevision = UUID(); startupWork?.cancel(); startupWork = nil }
-    private func cancelQueuedRecovery() { cancelAutomaticStart(); recoveryRevision = UUID(); recoveryWork?.cancel() }
+    private func cancelQueuedRecovery() { cancelAutomaticStart(); hotspotAutoStartWork?.cancel(); hotspotAutoStartWork = nil; recoveryRevision = UUID(); recoveryWork?.cancel() }
     func pauseSignal() { suspended = true; cancelQueuedRecovery() }
-    func resumeSignal() { suspended = false; applyPendingSettings(); append("电脑唤醒：检查已有核心，不强制重启。"); if desired { scheduleRecovery("电脑唤醒") } else { beginAutomaticStart() } }
-    func networkSignal() { refreshAddresses(); scheduleRecovery("网络变化") }
+    func resumeSignal() {
+        suspended = false
+        applyPendingSettings()
+        if !hotspotStandby {
+            if allowDiscovery && responder == nil { updateDiscovery() }
+            browser?.refresh()
+        }
+        append("电脑唤醒：检查已有核心，不强制重启。")
+        if desired { scheduleRecovery("电脑唤醒") }
+        else if !hotspotStandby { evaluateHotspotState(reason: "电脑唤醒"); beginAutomaticStart() }
+    }
+    func networkSignal() {
+        refreshAddresses()
+        if !hotspotStandby {
+            if allowDiscovery && responder == nil { updateDiscovery() }
+            browser?.refresh()
+        }
+        scheduleRecovery("网络变化")
+    }
     private var configurationSignature: String { "\(server)|\(localName)|\(peerName)|\(server ? "" : host)|\(layout)|\(inputSettings)|\(wakeDisplayOnRemoteInput)|\(switchDelay)|\(selectedDevice?.fingerprint ?? "")" }
     private func probeCore(_ completion: @escaping (Bool) -> Void) {
         guard coreReady, let channel = channel else { completion(false); return }
@@ -335,6 +408,12 @@ final class LinkModel: ObservableObject {
                 self.restarting = false; self.recoveryBlocked = true; self.title = "共享核心暂未响应"; self.detail = "保留进程，不自动反复重启。请查看日志后手动停止并重试。"; return
             }
             if !changed {
+                if !self.server && !self.connected && self.failingSince != nil && Date().timeIntervalSince(self.lastHotspotReloadAt) >= 20 {
+                    self.lastHotspotReloadAt = Date()
+                    self.append(reason + "：核心处于断线重连状态，安全重建连接通道。")
+                    self.reloadCore(reason: reason + "（重置断线连接）", automatic: true)
+                    return
+                }
                 self.urgentRecovery = false; self.restarting = false
                 self.append(reason + "：核心正常，保留进程 pid=\(owned.processIdentifier)。")
                 return
@@ -382,19 +461,45 @@ final class LinkModel: ObservableObject {
     }
     func refreshDiscovery() { browser?.refresh() }
     private func updateDiscovery() {
-        guard allowDiscovery, !closing, LinkConfiguration.validName(localName), let pin = PeerStore.pin(localFingerprint) else { stopDiscovery(); return }
+        guard initialized else { return }
+        guard allowDiscovery, !closing, !hotspotStandby, LinkConfiguration.validName(localName), let pin = PeerStore.pin(localFingerprint) else {
+            stopDiscovery()
+            if hotspotStandby { discoveryStatus = "热点低占用待机中 · 已暂停局域网发现" }
+            return
+        }
         let signature = localName + ":" + (server ? "server" : "client") + ":" + pin
-        if discoveryIdentity == signature { return }
+        if discoveryIdentity == signature && responder != nil && browser != nil { return }
         stopDiscovery(); discoveryIdentity = signature; let token = discoveryGeneration
         let service = DiscoveryResponder()
         if service.start(name: localName, identity: settingsDir.appendingPathComponent("tls/deskflow.pem"), role: server ? "server" : "client") { responder = service }
-        else { append("设备公告启动失败；可使用手动添加。") }
-        browser = DiscoveryClient(ownPin: pin, lastAddress: { [weak self] in self?.host ?? "" }, found: { [weak self] incoming in
-            DispatchQueue.main.async {
-                guard let self = self, !self.closing, self.discoveryGeneration == token else { return }
-                self.observeDevice(incoming)
+        else { append("设备公告启动失败；将在网络恢复时重试或可手动添加。") }
+        browser = DiscoveryClient(
+            ownPin: pin,
+            lastAddress: { [weak self] in self?.host ?? "" },
+            extraTargets: { [weak self] in
+                guard let gw = self?.currentNetwork.gatewayIP, HotspotPolicy.isUsableIPv4(gw) else { return [] }
+                return [gw]
+            },
+            intervalProvider: { [weak self] in
+                guard let self = self else { return 30 }
+                if self.connected { return 60 }
+                if self.running || self.tab == "devices" { return 5 }
+                return 30
+            },
+            found: { [weak self] incoming in
+                DispatchQueue.main.async {
+                    guard let self = self, !self.closing, self.discoveryGeneration == token else { return }
+                    self.observeDevice(incoming)
+                }
+            },
+            status: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self = self, self.discoveryGeneration == token, !self.closing else { return }
+                    self.discoveryStatus = message
+                    self.refreshDevices()
+                }
             }
-        }, status: { [weak self] message in DispatchQueue.main.async { guard let self = self, self.discoveryGeneration == token, !self.closing else { return }; self.discoveryStatus = message; self.refreshDevices() } })
+        )
     }
     func observeDevice(_ incoming: PairedDevice) {
         guard !closing, let peers = peers else { return }
@@ -419,20 +524,7 @@ final class LinkModel: ObservableObject {
         discoveryStatus = "局域网发现已关闭，可手动添加设备。"
     }
     func refreshAddresses() {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return }; defer { freeifaddrs(head) }
-        var list: [String] = []; var cursor = head
-        while let item = cursor {
-            defer { cursor = item.pointee.ifa_next }
-            guard let address = item.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
-            guard item.pointee.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
-            var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(address, socklen_t(address.pointee.sa_len), &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
-                let value = String(cString: name)
-                if !value.hasPrefix("127.") && !value.hasPrefix("198.18.") { list.append(value) }
-            }
-        }
-        addresses = list
+        addresses = DiscoveryNetwork.preferredLocalAddresses()
     }
     func save() {
         let d = defaults
@@ -500,20 +592,38 @@ final class LinkModel: ObservableObject {
         optionMap = "alt"; shiftMap = "shift"
     }
     func append(_ line: String) {
-        let entry = ISO8601DateFormatter().string(from: Date()) + " " + line
+        let entry = Self.logDateFormatter.string(from: Date()) + " " + line
         logs.append(entry); if logs.count > 300 { logs.removeFirst(logs.count - 300) }
         let file = settingsDir.appendingPathComponent("linkdesk-session.log")
+        rotateLogIfNeeded(file)
         do {
             try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
-            if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 2_097_152 { let backup = file.appendingPathExtension("1"); try? FileManager.default.removeItem(at: backup); try FileManager.default.moveItem(at: file, to: backup) }
             if !FileManager.default.fileExists(atPath: file.path) { _ = FileManager.default.createFile(atPath: file.path, contents: nil) }
             let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }; try handle.seekToEnd(); try handle.write(contentsOf: Data((entry + "\n").utf8))
         } catch { }
-
+    }
+    private func rotateLogIfNeeded(_ file: URL, maxBytes: Int = 2_097_152) {
+        if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxBytes {
+            let backup = file.appendingPathExtension("1")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.moveItem(at: file, to: backup)
+        }
     }
     func start() {
+        startInternal(automaticByHotspot: false)
+    }
+    private func startInternal(automaticByHotspot: Bool) {
         cancelAutomaticStart()
+        hotspotAutoStartWork?.cancel(); hotspotAutoStartWork = nil
         guard !running, !closing, !restarting else { return }
+        if !automaticByHotspot {
+            stoppedManuallyOnCurrentNetwork = false
+            if hotspotStandby {
+                hotspotTemporaryOverride = true
+                hotspotStandby = false
+                updateDiscovery()
+            }
+        }
         recoveryBlocked = false; identityRejected = false
         if !desired { resetFailure() }
         guard selectedDevice != nil else { tab = "devices"; issue = "请先选择并核对一台电脑。"; return }
@@ -536,14 +646,16 @@ final class LinkModel: ObservableObject {
             try prepareIdentity()
             guard let session = try peers?.session(server: server) else { throw NSError(domain: "LinkDesk", code: 7, userInfo: [NSLocalizedDescriptionKey: "设备列表未就绪。"] ) }
             activeProfile = session
+            let coreLog = session.appendingPathComponent("linkdesk-core.log")
+            rotateLogIfNeeded(coreLog)
             let config = session.appendingPathComponent("linkdesk-server.conf")
-            let text = try LinkConfiguration.settings(local: localName, peer: peerName, server: server, host: host, layout: layout, configPath: config.path, input: inputSettings, wakeDisplay: wakeDisplayOnRemoteInput, switchDelay: server ? switchDelay : 0, logPath: session.appendingPathComponent("linkdesk-core.log").path)
+            let text = try LinkConfiguration.settings(local: localName, peer: peerName, server: server, host: host, layout: layout, configPath: config.path, input: inputSettings, wakeDisplay: wakeDisplayOnRemoteInput, switchDelay: server ? switchDelay : 0, logPath: coreLog.path)
             try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
             try text.write(to: session.appendingPathComponent("LinkDesk.conf"), atomically: true, encoding: .utf8)
             try LinkConfiguration.links(local: localName, peer: peerName, layout: layout).write(to: config, atomically: true, encoding: .utf8)
             try verifyProtectedCore()
             save(); desired = true; lastSessionRequested = true; defaults.set(true, forKey: "lastSessionRequested"); activeConfiguration = configurationSignature
-            append("明确启动共享；用途=" + (server ? "共享" : "接收")); launch()
+            append((automaticByHotspot ? "热点触发自动启动共享；用途=" : "明确启动共享；用途=") + (server ? "共享" : "接收")); launch()
         } catch { issue = error.localizedDescription }
     }
     private func verifyProtectedCore() throws {
@@ -601,25 +713,166 @@ final class LinkModel: ObservableObject {
     }
     private func anotherCoreRunning() -> Bool {
         if let check = foreignCore { return check() }
-        let check = Process(); check.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); check.arguments = ["-x", "deskflow-core"]
-        check.standardOutput = FileHandle.nullDevice; check.standardError = FileHandle.nullDevice
-        do { try check.run(); check.waitUntilExit(); return check.terminationStatus == 0 } catch { return false }
+        return autoreleasepool {
+            let check = Process(); check.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); check.arguments = ["-x", "deskflow-core"]
+            check.standardOutput = FileHandle.nullDevice; check.standardError = FileHandle.nullDevice
+            do { try check.run(); check.waitUntilExit(); return check.terminationStatus == 0 } catch { return false }
+        }
     }
     func stop() {
+        stopInternal(byHotspotStandby: false)
+    }
+    private func stopInternal(byHotspotStandby: Bool) {
         stopRevision = UUID(); restartPending = false; settingsPending = false; urgentRecovery = false; resetFailure()
-        desired = false; lastSessionRequested = false; defaults.set(false, forKey: "lastSessionRequested"); connected = false
+        desired = false; connected = false
+        if !byHotspotStandby {
+            lastSessionRequested = false
+            defaults.set(false, forKey: "lastSessionRequested")
+            if hotspotAutoEnabled && !hotspotStandby {
+                stoppedManuallyOnCurrentNetwork = true
+            }
+        }
         cancelQueuedRecovery(); finishProbe(false)
-        guard let child = child, child.isRunning else { running = false; return }
+        let stopTitle = byHotspotStandby ? "低占用待机中" : "已停止"
+        let stopDetail = byHotspotStandby ? "未连接指定热点，已暂停后台发现与共享核心。" : "点击启动，恢复键鼠共享。"
+        guard let child = child, child.isRunning else {
+            running = false
+            if byHotspotStandby { updateDisplay(title: stopTitle, detail: stopDetail) }
+            return
+        }
         channel?.send("stop")
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            if child.isRunning { self.append("用户停止超时，终止持有的核心：pid=\(child.processIdentifier)"); child.terminate() }
-            if self.child === child && !self.desired { self.running = false; if !self.identityRejected { self.title = "已停止"; self.detail = "点击启动，恢复键鼠共享。" } }
+            if child.isRunning { self.append("停止超时，终止持有的核心：pid=\(child.processIdentifier)"); child.terminate() }
+            if self.child === child && !self.desired { self.running = false; if !self.identityRejected { self.updateDisplay(title: stopTitle, detail: stopDetail) } }
         }
-        title = "正在停止"; detail = "正在结束共享连接。"
+        updateDisplay(title: byHotspotStandby ? "正在进入低占用待机" : "正在停止", detail: byHotspotStandby ? "正在关闭连接核心与后台发现。" : "正在结束共享连接。")
+    }
+    func applyNetworkSnapshot(_ snapshot: NetworkSnapshot) {
+        guard !closing else { return }
+        let oldKey = lastNetworkIdentityKey
+        let newKey = snapshot.networkIdentityKey
+        currentNetwork = snapshot
+        refreshAddresses()
+        if !oldKey.isEmpty && oldKey != newKey {
+            if hotspotTemporaryOverride {
+                hotspotTemporaryOverride = false
+                append("网络切换，已自动清除“临时开启”，恢复热点自动策略。")
+            }
+            stoppedManuallyOnCurrentNetwork = false
+        }
+        lastNetworkIdentityKey = newKey
+        evaluateHotspotState(reason: oldKey != newKey ? "网络切换" : "网络状态刷新")
+        if !hotspotStandby && desired && !oldKey.isEmpty && oldKey != newKey {
+            scheduleRecovery("网络切换")
+        }
+    }
+    func refreshHotspotSnapshot() {
+        if let monitor = hotspotMonitor {
+            monitor.refreshNow()
+        } else {
+            applyNetworkSnapshot(HotspotMonitor.captureSnapshot())
+        }
+    }
+    func addCurrentHotspotRule() {
+        if hotspotMonitor != nil {
+            let latest = HotspotMonitor.captureSnapshot()
+            if latest.hasUsableNetwork { currentNetwork = latest }
+        }
+        guard let candidate = HotspotPolicy.makeRule(from: currentNetwork) else {
+            issue = "当前尚未检测到有效的局域网或热点。请先连上台式机热点后再点击添加。"
+            return
+        }
+        if HotspotPolicy.isDuplicateRule(candidate, in: hotspotRules) {
+            issue = "该热点或网络已在规则列表中（\(candidate.label)）。"
+            return
+        }
+        hotspotRules.append(candidate)
+        persistHotspotRules()
+        append("已添加热点规则：\(candidate.label)")
+        evaluateHotspotState(reason: "新增热点规则")
+    }
+    func removeHotspotRule(_ id: String) {
+        hotspotRules.removeAll { $0.id == id }
+        persistHotspotRules()
+        evaluateHotspotState(reason: "移除热点规则")
+    }
+    func enableHotspotTemporaryOverride() {
+        hotspotTemporaryOverride = true
+        stoppedManuallyOnCurrentNetwork = false
+        append("用户已临时开启共享（下次切换网络后自动恢复热点策略）。")
+        evaluateHotspotState(reason: "临时开启")
+        if !running && !desired && selectedDevice != nil {
+            startInternal(automaticByHotspot: false)
+        }
+    }
+    private func persistHotspotRules() {
+        if let data = try? JSONEncoder().encode(hotspotRules) {
+            defaults.set(data, forKey: "hotspotRules")
+        }
+    }
+    private func evaluateHotspotState(reason: String) {
+        guard initialized, !closing else { return }
+        let evaluation = HotspotPolicy.evaluate(
+            enabled: hotspotAutoEnabled,
+            rules: hotspotRules,
+            temporaryOverride: hotspotTemporaryOverride,
+            snapshot: currentNetwork
+        )
+        switch evaluation {
+        case .disabled:
+            hotspotStatusText = "已关闭热点自动启停（常驻运行模式）"
+            if hotspotStandby {
+                hotspotStandby = false
+                if !running && !desired { updateDisplay(title: "准备连接", detail: "启动共享后，另一台电脑就可以连接。") }
+                updateDiscovery()
+            }
+        case .overrideActive:
+            hotspotStatusText = "临时开启中（切换网络后自动恢复热点限制）"
+            let wasStandby = hotspotStandby
+            hotspotStandby = false
+            if wasStandby {
+                updateDiscovery()
+                browser?.refresh()
+            }
+        case .standby(let standReason):
+            hotspotStatusText = standReason
+            hotspotAutoStartWork?.cancel(); hotspotAutoStartWork = nil
+            if !hotspotStandby {
+                hotspotStandby = true
+                append("进入低占用待机：" + standReason)
+            }
+            stopDiscovery()
+            discoveryStatus = "热点低占用待机中 · 已暂停局域网发现"
+            if running || desired {
+                stopInternal(byHotspotStandby: true)
+            } else if !identityRejected {
+                updateDisplay(title: "低占用待机中", detail: standReason)
+            }
+        case .matched(let rule):
+            hotspotStatusText = "已命中热点：\(rule.label)"
+            let wasStandby = hotspotStandby
+            hotspotStandby = false
+            if wasStandby {
+                append("检测到目标热点（\(rule.label)），退出低占用待机（\(reason)）。")
+                updateDiscovery()
+                browser?.refresh()
+            }
+            if !running && !desired && !restarting && !stoppedManuallyOnCurrentNetwork && selectedDevice != nil && desktopReady {
+                hotspotAutoStartWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, !self.closing, self.hotspotAutoEnabled, !self.hotspotStandby,
+                          !self.stoppedManuallyOnCurrentNetwork, !self.running, !self.desired, !self.restarting,
+                          self.selectedDevice != nil, self.desktopReady else { return }
+                    self.startInternal(automaticByHotspot: true)
+                }
+                hotspotAutoStartWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + hotspotAutoStartDelay, execute: work)
+            }
+        }
     }
     func shutdown() {
         resetFailure()
-        closing = true; generation = UUID(); cancelQueuedRecovery(); finishProbe(false); networkMonitor.cancel(); stopDiscovery()
+        closing = true; generation = UUID(); cancelQueuedRecovery(); finishProbe(false); hotspotMonitor?.stop(); networkMonitor.cancel(); stopDiscovery()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }; workspaceObservers.removeAll()
         desired = false; channel?.send("stop")
         if let child = child {
@@ -681,18 +934,46 @@ final class LinkModel: ObservableObject {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     weak var model: LinkModel?
     var item: NSStatusItem?
+    private let statusMenuItem = NSMenuItem(title: "状态：准备连接", action: nil, keyEquivalent: "")
+    private let toggleMenuItem = NSMenuItem(title: "启动共享", action: #selector(toggleSharing), keyEquivalent: "")
+    private let overrideMenuItem = NSMenuItem(title: "临时开启共享", action: #selector(temporaryOverride), keyEquivalent: "")
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let url = Bundle.main.url(forResource: "LinkDesk", withExtension: "icns"), let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item?.button?.image = NSImage(systemSymbolName: "rectangle.connected.to.line.below", accessibilityDescription: "LinkDesk")
         let menu = NSMenu()
+        menu.delegate = self
+        statusMenuItem.isEnabled = false
+        menu.addItem(statusMenuItem)
+        menu.addItem(.separator())
         let open = NSMenuItem(title: "打开 LinkDesk", action: #selector(showWindow), keyEquivalent: ""); open.target = self; menu.addItem(open)
+        toggleMenuItem.target = self; menu.addItem(toggleMenuItem)
+        overrideMenuItem.target = self; menu.addItem(overrideMenuItem)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出并停止共享", action: #selector(quitApp), keyEquivalent: ""); quit.target = self; menu.addItem(quit)
         item?.menu = menu
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let model = model else { return }
+        let stateLabel = model.hotspotStandby ? "低占用待机中" : model.title
+        statusMenuItem.title = "状态：" + stateLabel
+        toggleMenuItem.title = model.running ? "停止共享" : "启动共享"
+        toggleMenuItem.isEnabled = model.running || model.selectedDevice != nil
+        overrideMenuItem.isHidden = !model.hotspotStandby
+        overrideMenuItem.isEnabled = model.selectedDevice != nil
+    }
+    @objc func toggleSharing() {
+        guard let model = model else { return }
+        if model.running { model.stop() }
+        else if model.selectedDevice != nil { model.start() }
+        else { showWindow(); model.tab = "devices" }
+    }
+    @objc func temporaryOverride() {
+        guard let model = model else { return }
+        model.enableHotspotTemporaryOverride()
     }
     @objc func showWindow() { NSApp.activate(ignoringOtherApps: true); NSApp.windows.first(where: { $0.title == "LinkDesk" })?.makeKeyAndOrderFront(nil) }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return false }
@@ -779,6 +1060,22 @@ struct RootView: View {
                 Label(model.connected ? "已加密" : "加密连接", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
             }
             Text(model.detail).font(.callout).foregroundStyle(.secondary)
+            if model.hotspotStandby {
+                HStack(spacing: 12) {
+                    Image(systemName: "moon.zzz.fill").foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已进入后台低占用待机").font(.subheadline.weight(.semibold))
+                        Text(model.hotspotStatusText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("临时开启") { model.enableHotspotTemporaryOverride() }.buttonStyle(.bordered)
+                }.padding(12).background(paper, in: RoundedRectangle(cornerRadius: 12))
+            } else if model.hotspotTemporaryOverride {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.fill").foregroundStyle(accent)
+                    Text("当前处于临时开启状态，下次切换网络后将自动恢复热点策略。").font(.caption).foregroundStyle(.secondary)
+                }.padding(10).background(paper, in: RoundedRectangle(cornerRadius: 12))
+            }
             HStack(spacing: 24) {
                 computer(model.localName, model.server ? "共享键鼠 · 本机" : "接收键鼠 · 本机", "laptopcomputer")
                 Image(systemName: model.layout == "up" || model.layout == "down" ? "arrow.up.arrow.down" : "arrow.left.arrow.right").font(.title2).foregroundStyle(accent)
@@ -892,6 +1189,51 @@ struct RootView: View {
             settingRow("关闭窗口后留在后台", "窗口关闭后继续共享，通过菜单栏图标重新打开。", $model.background)
             Divider()
             settingRow("局域网发现与自动查找", "发现同一局域网的电脑，核对所选设备身份后更新地址。", $model.allowDiscovery)
+        }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("热点自动启停（后台低占用）").font(.headline)
+                Spacer()
+                if model.hotspotStandby {
+                    Text("低占用待机中").font(.caption.bold()).foregroundStyle(accent)
+                }
+            }
+            settingRow("仅在指定热点自动开启共享", "连上指定热点（按网关 MAC / 网段自动识别，无需定位权限）自动开启共享；离开热点自动关闭核心并暂停发现，后台几乎零占用。", $model.hotspotAutoEnabled)
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("当前网络：" + model.currentNetwork.summaryText).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text("策略状态：" + model.hotspotStatusText).font(.caption).foregroundStyle(model.hotspotStandby ? accent : .secondary)
+            }
+            HStack(spacing: 12) {
+                Button("一键添加当前热点") { model.addCurrentHotspotRule() }.buttonStyle(.borderedProminent).tint(accent)
+                Button("刷新检测") { model.refreshHotspotSnapshot() }.buttonStyle(.bordered)
+                if model.hotspotStandby {
+                    Button("临时开启一次") { model.enableHotspotTemporaryOverride() }.buttonStyle(.bordered)
+                }
+                Spacer()
+            }
+            if model.hotspotRules.isEmpty {
+                Text("尚未添加热点规则。请先连上台式机的热点，然后点击上方“一键添加当前热点”。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(model.hotspotRules) { rule in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rule.label).font(.subheadline.weight(.medium))
+                                Text([
+                                    rule.subnetCIDR.map { "网段 \($0)" },
+                                    rule.gatewayIP.map { "网关 \($0)" },
+                                    rule.gatewayMac.map { "MAC \($0)" },
+                                    rule.ssid.map { "Wi-Fi \($0)" }
+                                ].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("删除") { model.removeHotspotRule(rule.id) }.buttonStyle(.borderless).foregroundStyle(.secondary)
+                        }.padding(10).background(paper, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
         VStack(alignment: .leading, spacing: 16) {
             Text("显示保护").font(.headline)

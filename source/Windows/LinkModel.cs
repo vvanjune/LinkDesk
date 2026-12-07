@@ -40,6 +40,8 @@ public sealed class Preferences {
  public double VerticalSpeed {get;set;}=1;
  public double HorizontalSpeed {get;set;}=1;
  public bool AutoDiscover {get;set;}=true;
+ public bool HotspotAutoEnabled {get;set;}
+ public List<HotspotRule> HotspotRules {get;set;}=new();
 }
 public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  public string AppVersion => typeof(LinkModel).Assembly.GetName().Version?.ToString(3) ?? "开发版本";
@@ -54,36 +56,57 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private readonly TimeSpan failureNotice, failureEscalate;
  private DateTime? failingSince;
  private DateTime lastRefreshAt=DateTime.MinValue;
+ private DateTime lastHotspotReloadAt=DateTime.MinValue;
+ private bool failureReloadTriggered;
  private int failureCount;
  private bool failureEscalated;
  private long failureRevision;
  internal int FailureRefreshes {get;private set;}
- private void ResetFailure(){connectionFailure="";refusalDetail="";failingSince=null;failureCount=0;failureEscalated=false;lastRefreshAt=DateTime.MinValue;failureRevision++;}
+ private void ResetFailure(){connectionFailure="";refusalDetail="";failingSince=null;failureCount=0;failureEscalated=false;failureReloadTriggered=false;lastRefreshAt=DateTime.MinValue;failureRevision++;}
  private void ConnectionRecovered(){
   if(failingSince is {} since){var elapsed=DateTime.UtcNow-since;Log($"连接恢复，本次中断 {(int)elapsed.TotalMinutes} 分 {elapsed.Seconds} 秒");}
   ResetFailure();
  }
+ private void UpdateDisplay(string newStatus,string newDetail){
+  if(Status!=newStatus)Status=newStatus;
+  if(Detail!=newDetail)Detail=newDetail;
+ }
  internal bool ObserveConnectionOutput(string line){
   if(disposed||!desired||Server)return false;
-  if(line.Contains("connected to secure socket",StringComparison.OrdinalIgnoreCase)){if(Connected||refusalDetail.Length>0)return false;Status="正在确认共享连接";Detail="加密通道已建立，等待共享会话确认。";return false;}
+  if(line.Contains("connected to secure socket",StringComparison.OrdinalIgnoreCase)){if(Connected||refusalDetail.Length>0)return false;UpdateDisplay("正在确认共享连接","加密通道已建立，等待共享会话确认。");return false;}
   if(!line.Contains("failed to connect to server",StringComparison.OrdinalIgnoreCase)&&!line.Contains("server is dead",StringComparison.OrdinalIgnoreCase))return false;
   connectionFailure=line.Contains("refused",StringComparison.OrdinalIgnoreCase)?"当前地址的连接被拒绝，请确认对端已启动共享并允许局域网访问。":
    line.Contains("timed out",StringComparison.OrdinalIgnoreCase)?"连接超时，尚不能判断是对端未就绪、网络隔离还是防火墙阻断。":
    line.Contains("server is dead",StringComparison.OrdinalIgnoreCase)?"与共享端的连接已中断，正在等待重新连接。":"暂时无法建立连接，请确认地址和对端共享状态。";
   Connected=false;failureCount++;
-  if(failingSince is null){Status="正在重连所选设备";Detail="当前地址："+Host;failingSince=DateTime.UtcNow;Log("连接失败开始："+Host);_=WatchFailure(++failureRevision);}
+  if(failingSince is null){UpdateDisplay("正在重连所选设备","当前地址："+Host);failingSince=DateTime.UtcNow;failureReloadTriggered=false;Log("连接失败开始："+Host);_=WatchFailure(++failureRevision);}
   return true;
  }
  private async Task WatchFailure(long revision){
+  var delayMs=failureNotice<TimeSpan.FromSeconds(1)?100:1000;
   while(revision==failureRevision&&failingSince is {} since&&!disposed&&desired&&!Server){
    if(Running&&!restarting&&!recovery.Paused&&!recovery.Blocked){
     var now=DateTime.UtcNow;var elapsed=now-since;
     if(AutoConnect&&elapsed>=failureNotice&&(now-lastRefreshAt).TotalSeconds>=15){lastRefreshAt=now;FailureRefreshes++;discovery?.Refresh();}
+    var reloadAfter=failureNotice>TimeSpan.FromSeconds(25)?failureNotice:TimeSpan.FromSeconds(25);
+    if(AutoConnect&&!failureReloadTriggered&&elapsed>=reloadAfter&&(now-lastHotspotReloadAt).TotalSeconds>=25&&pipe?.IsConnected==true&&DesktopReady){
+     failureReloadTriggered=true;
+     lastHotspotReloadAt=now;
+     Log($"连续重连超过 {(int)elapsed.TotalSeconds} 秒未成功，安全重建连接核心。");
+     _ = ReloadCoreSafe("连接持续失败，重新建立连接");
+    }
     if(elapsed>=failureEscalate&&!failureEscalated){failureEscalated=true;Log("连接失败持续："+Host+"；请检查对端共享与网络。");}
     ShowConnectionFailure();
    }
-   await Task.Delay(100);
+   await Task.Delay(delayMs);
   }
+ }
+ private async Task ReloadCoreSafe(string reason){
+  if(restarting||disposed||!desired)return;
+  restarting=true;
+  try{await ReloadCore(reason,automatic:true);}
+  catch(Exception e){Log("自动重建连接失败："+e.Message);}
+  finally{restarting=false;}
  }
  internal string ConnectionDiagnosis {
   get {
@@ -95,10 +118,10 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  }
  private void ShowConnectionFailure(){
   if(!desired||Connected||restarting||recovery.Blocked)return;
-  if(refusalDetail.Length>0){Status="连接被拒绝";Detail=refusalDetail;return;}
+  if(refusalDetail.Length>0){UpdateDisplay("连接被拒绝",refusalDetail);return;}
   if(failingSince is not {} since)return;
-  Status=failureEscalated?"无法连接所选设备":DateTime.UtcNow-since>=failureNotice?(AutoConnect&&AutoDiscover?"正在重新查找所选设备":"正在等待重新连接"):"正在重连所选设备";
-  Detail=ConnectionDiagnosis;
+  var newStatus=failureEscalated?"无法连接所选设备":DateTime.UtcNow-since>=failureNotice?(AutoConnect&&AutoDiscover?"正在重新查找所选设备":"正在等待重新连接"):"正在重连所选设备";
+  UpdateDisplay(newStatus,ConnectionDiagnosis);
  }
  private readonly RecoveryIntent recovery = new();
  private CancellationTokenSource? startup;
@@ -154,6 +177,33 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   set{if(int.TryParse(value,out var v))preferences.SwitchDelay=Math.Clamp(v,0,5000);Changed();}
  }
  public bool AutoDiscover {get=>preferences.AutoDiscover;set{preferences.AutoDiscover=value;Save();Changed();Changed(nameof(CanManualHost));ConfigureDiscovery();}}
+ public bool HotspotAutoEnabled {
+  get=>preferences.HotspotAutoEnabled;
+  set{
+   if(preferences.HotspotAutoEnabled==value)return;
+   preferences.HotspotAutoEnabled=value;
+   if(!value){hotspotTemporaryOverride=false;stoppedManuallyOnCurrentNetwork=false;}
+   Save();
+   Changed();
+   EvaluateHotspotState("热点开关变更");
+  }
+ }
+ public ObservableCollection<HotspotRule> HotspotRules {get;private set;}=new();
+ private bool hotspotTemporaryOverride;
+ public bool HotspotTemporaryOverride {get=>hotspotTemporaryOverride;private set{if(hotspotTemporaryOverride==value)return;hotspotTemporaryOverride=value;Changed();Changed(nameof(CanTemporaryOverride));}}
+ private bool hotspotStandby;
+ public bool HotspotStandby {get=>hotspotStandby;private set{if(hotspotStandby==value)return;hotspotStandby=value;Changed();Changed(nameof(CanTemporaryOverride));}}
+ public bool CanTemporaryOverride=>HotspotStandby&&SelectedDevice is not null;
+ private NetworkSnapshot currentNetwork=NetworkSnapshot.Empty;
+ public string CurrentNetworkSummary=>currentNetwork.SummaryText;
+ private string hotspotStatusText="未启用热点自动启停";
+ public string HotspotStatusText {get=>hotspotStatusText;private set{if(hotspotStatusText==value)return;hotspotStatusText=value;Changed();}}
+ private HotspotMonitor? hotspotMonitor;
+ private CancellationTokenSource? hotspotAutoStartCts;
+ private TimeSpan hotspotAutoStartDelay=TimeSpan.FromMilliseconds(1500);
+ private string lastNetworkIdentityKey="";
+ private bool stoppedManuallyOnCurrentNetwork;
+ private bool initialized;
  public bool CanManualHost=>CanEdit&&!Server;
  public string LocalFingerprint {get;private set;}="正在准备本机身份…";
  private string discoveryStatus="正在查找局域网设备";
@@ -181,7 +231,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private string status="准备连接",detail="选择已配对设备后启动连接。";
  public string Status {get=>status;private set{status=value;Changed();}}
  public string Detail {get=>detail;private set{detail=value;Changed();}}
- public string Address => Server?string.Join(" / ",NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up).SelectMany(n=>n.GetIPProperties().UnicastAddresses).Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&!a.Address.ToString().StartsWith("127.")).Select(a=>a.Address.ToString())):Host;
+ public string Address => Server?string.Join(" / ",NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up&&n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)).SelectMany(n=>n.GetIPProperties().UnicastAddresses).Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&HotspotPolicy.IsUsableIPv4(a.Address.ToString())).Select(a=>a.Address.ToString())):Host;
  public void PropertyChangedForAddress()=>Changed(nameof(Address));
  public bool LoginEnabled {
   get { using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"); return key?.GetValue("LinkDesk") is string; }
@@ -195,12 +245,15 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   }
  }
  public LinkModel() : this(null,null,true,null,null) {}
- internal LinkModel(string? profile,string? core,bool systemEvents,Func<DesktopSnapshot>? readiness,TimeSpan? delay,TimeSpan? failureNotice=null,TimeSpan? failureEscalate=null) {
+ internal LinkModel(string? profile,string? core,bool systemEvents,Func<DesktopSnapshot>? readiness,TimeSpan? delay,TimeSpan? failureNotice=null,TimeSpan? failureEscalate=null,TimeSpan? hotspotDelay=null) {
   this.failureNotice=failureNotice??TimeSpan.FromSeconds(30);this.failureEscalate=failureEscalate??TimeSpan.FromSeconds(60);
+  if(hotspotDelay is {} hd)hotspotAutoStartDelay=hd;
   folder=profile??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LinkDesk");
   tlsFolder=Path.Combine(folder,"tls");engine=core??Path.Combine(AppContext.BaseDirectory,"core","deskflow-core.exe");
   observeSystemEvents=systemEvents;desktopState=readiness??WindowsDesktopState.Read;recoveryDelay=delay??TimeSpan.FromSeconds(10);
   try { preferences=JsonSerializer.Deserialize<Preferences>(File.ReadAllText(Path.Combine(folder,"preferences.json")))??new(); } catch { preferences=new(); }
+  preferences.HotspotRules ??= new();
+  HotspotRules=new ObservableCollection<HotspotRule>(preferences.HotspotRules);
   try{
    PrepareIdentity();
    if(!Name(LocalName)){var machine=Regex.Replace(Environment.MachineName,"[^A-Za-z0-9_.-]","-").Trim('-');if(string.IsNullOrEmpty(machine))machine="Windows";LocalName=machine[..Math.Min(100,machine.Length)]+"-"+PeerStore.Pin(LocalFingerprint)![..6];}
@@ -208,8 +261,15 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   }catch(Exception e){Log("身份或设备列表准备失败："+e.Message);Detail=e.Message;}
   // Keep an existing enabled login item pointing at the executable after an update/move.
   if(observeSystemEvents)try{using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",true);if(key?.GetValue("LinkDesk") is string)key.SetValue("LinkDesk","\""+Environment.ProcessPath+"\" --background");}catch(Exception e){Log("自启动路径更新失败："+e.Message);}
+  initialized=true;
+  if(observeSystemEvents){
+   NetworkChange.NetworkAddressChanged+=NetworkChanged;SystemEvents.PowerModeChanged+=PowerChanged;SystemEvents.SessionSwitch+=SessionChanged;
+   hotspotMonitor=new HotspotMonitor(snap=>Application.Current.Dispatcher.BeginInvoke(()=>ApplyNetworkSnapshot(snap)));
+   hotspotMonitor.Start();
+  }else{
+   EvaluateHotspotState("初始化");
+  }
   ConfigureDiscovery();
-  if(observeSystemEvents){NetworkChange.NetworkAddressChanged+=NetworkChanged;SystemEvents.PowerModeChanged+=PowerChanged;SystemEvents.SessionSwitch+=SessionChanged;}
   Log("启动显示保护已启用；启动应用不会继承旧版自动开启共享的行为。");
  }
  private void PrepareIdentity(){LocalFingerprint=LinkIdentity.Prepare(folder,observeSystemEvents?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"Deskflow","tls"):null);Changed(nameof(LocalFingerprint));}
@@ -219,7 +279,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(restoreInput){var input=peer.Input??new PeerInput{Command=peer.Platform=="macOS"?"ctrl":"super",Control=peer.Platform=="macOS"?"super":"ctrl"};MapSuper=input.Command;MapControl=input.Control;MapOption=input.Option;MapShift=input.Shift;InvertVertical=input.InvertVertical;InvertHorizontal=input.InvertHorizontal;VerticalSpeed=input.VerticalSpeed;HorizontalSpeed=input.HorizontalSpeed;}
   Changed(nameof(Address));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));
  }
- private void RefreshDevices(){Devices=new ObservableCollection<PairedDevice>(peers?.Devices??Array.Empty<PairedDevice>());Changed(nameof(Devices));Changed(nameof(SelectedDevice));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));}
+ private void RefreshDevices(){Devices=new ObservableCollection<PairedDevice>(peers?.Devices??Array.Empty<PairedDevice>());Changed(nameof(Devices));Changed(nameof(SelectedDevice));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));Changed(nameof(CanTemporaryOverride));}
  public void SelectDevice(string id) {
   if(Running){MessageBox.Show("请先停止共享，再切换设备。","LinkDesk");return;}
   var peer=peers?.Devices.FirstOrDefault(d=>d.Id==id);if(peer is null)return;
@@ -242,8 +302,14 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  public void ForgetDevice(string id){if(Running){MessageBox.Show("请先停止共享，再忘记设备。","LinkDesk");return;}try{if(SelectedDevice?.Id==id)Stop();peers?.Forget(id);RefreshDevices();Status="配对已移除";Detail="再次连接需要重新核对指纹。";}catch(Exception e){MessageBox.Show(e.Message,"LinkDesk");}}
  public void RefreshDiscovery()=>discovery?.Refresh();
  public void ConfigureDiscovery() {
+  if(!initialized)return;
   var signature=LocalName+":"+Server+":"+LocalFingerprint+":"+AutoDiscover;
-  if(!disposed&&discoveryIdentity==signature&&discovery is not null)return;
+  if(!disposed&&HotspotStandby){
+   discoveryIdentity=null;discoveryGeneration++;discovery?.Dispose();discovery=null;announcement?.Dispose();announcement=null;
+   DiscoveryStatus="热点低占用待机中 · 已暂停局域网发现";
+   return;
+  }
+  if(!disposed&&discoveryIdentity==signature&&discovery is not null&&announcement is not null)return;
   discoveryIdentity=signature;
   var revision=++discoveryGeneration;discovery?.Dispose();discovery=null;announcement?.Dispose();announcement=null;
   if(disposed||!AutoDiscover){DiscoveryStatus="发现已关闭，可手动添加设备。";return;}
@@ -253,7 +319,9 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    incoming=>Application.Current.Dispatcher.BeginInvoke(()=>{
     if(disposed||revision!=discoveryGeneration||peers is null)return;
     ObserveDiscovered(incoming);
-   }),message=>Application.Current.Dispatcher.BeginInvoke(()=>{if(!disposed&&revision==discoveryGeneration){DiscoveryStatus=message;RefreshDevices();}}));
+   }),message=>Application.Current.Dispatcher.BeginInvoke(()=>{if(!disposed&&revision==discoveryGeneration){DiscoveryStatus=message;RefreshDevices();}}),
+   ()=>string.IsNullOrWhiteSpace(currentNetwork.GatewayIP)?Array.Empty<string>():new[]{currentNetwork.GatewayIP!},
+   ()=>Connected?TimeSpan.FromSeconds(60):Running?TimeSpan.FromSeconds(5):TimeSpan.FromSeconds(30));
  }
  internal void ObserveDiscovered(PairedDevice incoming){
   if(disposed||peers is null)return;
@@ -270,7 +338,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  }
  public void BeginAutomaticStart() {
   CancelAutomaticStart();
-  if(disposed||!AutoStartOnLaunch||!preferences.LastSessionRequested||Running)return;
+  if(disposed||!AutoStartOnLaunch||!preferences.LastSessionRequested||Running||HotspotStandby)return;
   startup=new CancellationTokenSource();AutomaticStartTask=AutomaticStart(startup.Token);
  }
  private async Task AutomaticStart(CancellationToken token) {
@@ -279,7 +347,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    // The explicit opt-in is separate from login startup and old AutoConnect.
    await Task.Delay(TimeSpan.FromSeconds(15),token);
    var stable=new DesktopStability();
-   while(!disposed&&!token.IsCancellationRequested&&AutoStartOnLaunch&&preferences.LastSessionRequested) {
+   while(!disposed&&!token.IsCancellationRequested&&AutoStartOnLaunch&&preferences.LastSessionRequested&&!HotspotStandby) {
     if(!suspended&&!locked&&stable.Observe(ReadDesktop(),DateTimeOffset.UtcNow,TimeSpan.FromSeconds(5))) {
      Log("已确认默认用户桌面与物理显示路径稳定，执行已明确启用的自动共享。");Start();return;
     }
@@ -289,19 +357,20 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  }
  private DesktopSnapshot ReadDesktop(){try{return desktopState();}catch{return new(false,"");}}
  private void CancelAutomaticStart(){startup?.Cancel();startup?.Dispose();startup=null;}
+ private void CancelHotspotAutoStart(){hotspotAutoStartCts?.Cancel();hotspotAutoStartCts?.Dispose();hotspotAutoStartCts=null;}
  private void NetworkChanged(object? sender,EventArgs e)=>Application.Current.Dispatcher.BeginInvoke(NetworkSignal);
- internal void NetworkSignal(){if(disposed)return;Changed(nameof(Address));discovery?.Refresh();RequestRecovery("网络变化");}
- internal void PauseSignal(){suspended=true;recovery.Pause(true);CancelAutomaticStart();}
+ internal void NetworkSignal(){if(disposed)return;Changed(nameof(Address));if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}RequestRecovery("网络变化");}
+ internal void PauseSignal(){suspended=true;recovery.Pause(true);CancelAutomaticStart();CancelHotspotAutoStart();}
  private void PowerChanged(object sender,PowerModeChangedEventArgs e)=>Application.Current.Dispatcher.BeginInvoke(()=>{
   if(disposed)return;
   if(e.Mode==PowerModes.Suspend){PauseSignal();Log("系统挂起，已取消排队恢复；保留已有核心。");}
   else if(e.Mode==PowerModes.Resume)ResumeSignal();
  });
- internal void ResumeSignal(){if(disposed)return;suspended=false;recovery.Pause(locked);ApplyPendingSettings();discovery?.Refresh();Log("系统恢复：仅检查现有核心，不强制重启。");if(desired)RequestRecovery("电脑唤醒");else BeginAutomaticStart();}
+ internal void ResumeSignal(){if(disposed)return;suspended=false;recovery.Pause(locked);ApplyPendingSettings();if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}Log("系统恢复：仅检查现有核心，不强制重启。");if(desired)RequestRecovery("电脑唤醒");else if(!HotspotStandby){EvaluateHotspotState("电脑唤醒");BeginAutomaticStart();}}
  private void SessionChanged(object sender,SessionSwitchEventArgs e)=>Application.Current.Dispatcher.BeginInvoke(()=>{
   if(disposed)return;
-  if(e.Reason==SessionSwitchReason.SessionLock){locked=true;recovery.Pause(true);CancelAutomaticStart();Log("会话锁定，已暂停排队启动与恢复。");}
-  else if(e.Reason==SessionSwitchReason.SessionUnlock){locked=false;recovery.Pause(suspended);ApplyPendingSettings();if(desired)RequestRecovery("会话解锁");else BeginAutomaticStart();}
+  if(e.Reason==SessionSwitchReason.SessionLock){locked=true;recovery.Pause(true);CancelAutomaticStart();CancelHotspotAutoStart();Log("会话锁定，已暂停排队启动与恢复。");}
+  else if(e.Reason==SessionSwitchReason.SessionUnlock){locked=false;recovery.Pause(suspended);ApplyPendingSettings();if(desired)RequestRecovery("会话解锁");else if(!HotspotStandby){EvaluateHotspotState("会话解锁");BeginAutomaticStart();}}
  });
  private async Task<bool> ProbeCore() {
   if(pipe?.IsConnected!=true)return false;
@@ -326,7 +395,14 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    bool changed=Running&&DesiredConfiguration()!=activeConfiguration;
    var action=recovery.Decide(request,AutoConnect,true,online,Running,responsive,changed);
    Log(reason+"：恢复检查="+action+"，进程="+(child?.Id.ToString()??"none"));
-   if(action==RecoveryAction.Keep){return;}
+   if(action==RecoveryAction.Keep){
+    if(!Server&&!Connected&&failingSince is not null&&(DateTime.UtcNow-lastHotspotReloadAt).TotalSeconds>=20){
+     lastHotspotReloadAt=DateTime.UtcNow;
+     Log(reason+"：核心处于断线重连状态，安全重建连接通道。");
+     if(recovery.Current(request,AutoConnect))await ReloadCore(reason+"（重置断线连接）",automatic:true);
+    }
+    return;
+   }
    if(action==RecoveryAction.Hold){recovery.Block();Status="共享核心暂未响应";Detail="保留现场，不自动反复重启。请查看连接日志后手动停止并重试。";return;}
    if(action==RecoveryAction.Start){if(restartPending){WriteConfiguration();Launch();restartPending=false;}return;}
    if(action!=RecoveryAction.Reload)return;
@@ -375,10 +451,28 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private string DesiredConfiguration()=>string.Join("|",Server,LocalName,PeerName,Server?"":Host,Layout,MapSuper,MapControl,MapOption,MapShift,InvertVertical,InvertHorizontal,VerticalSpeed,HorizontalSpeed,WakeDisplayOnRemoteInput,Server?SwitchDelayChoice:"0",SelectedDevice?.Fingerprint);
 
  private static bool Name(string s)=>Regex.IsMatch(s,@"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$");
- public void Start() {
+ private static void RotateLogIfNeeded(string file,long maxBytes=2097152){
+  try{
+   if(File.Exists(file)&&new FileInfo(file).Length>maxBytes){
+    File.Copy(file,file+".1",true);
+    File.Delete(file);
+   }
+  }catch{}
+ }
+ public void Start() => StartInternal(automaticByHotspot:false);
+ private void StartInternal(bool automaticByHotspot) {
   CancelAutomaticStart();
+  CancelHotspotAutoStart();
   if(disposed)return;
   if(Running||restarting)return;
+  if(!automaticByHotspot){
+   stoppedManuallyOnCurrentNetwork=false;
+   if(HotspotStandby){
+    HotspotTemporaryOverride=true;
+    HotspotStandby=false;
+    ConfigureDiscovery();
+   }
+  }
   if(!File.Exists(engine)){MessageBox.Show("安装包中的连接核心不完整。请重新解压整个 LinkDesk 安装包，不要只复制 LinkDesk.exe。","LinkDesk");return;}
   if(Process.GetProcessesByName("deskflow").Any()||Process.GetProcessesByName("deskflow-core").Any()){MessageBox.Show("请先从系统托盘退出原版 Deskflow，然后在 LinkDesk 启动连接。","LinkDesk");return;}
   if(SelectedDevice is null){MessageBox.Show("请先在配对设备中选择并核对一台电脑。","LinkDesk");return;}
@@ -388,11 +482,12 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(!File.Exists(Path.Combine(Path.GetDirectoryName(engine)!,"settings","Deskflow.conf"))){MessageBox.Show("连接核心的便携配置缺失，请重新解压完整安装包。","LinkDesk");return;}
   try {
    VerifyProtectedCore();PrepareIdentity();ConfigureDiscovery();WriteConfiguration();
-   identityRejected=false;ResetFailure();preferences.LastSessionRequested=true;Save();desired=true;recovery.StartSession();recovery.Pause(suspended||locked);Log("用户授权启动共享；用途="+(Server?"共享":"接收"));Launch();
+   identityRejected=false;ResetFailure();preferences.LastSessionRequested=true;Save();desired=true;recovery.StartSession();recovery.Pause(suspended||locked);Log((automaticByHotspot?"热点触发自动启动共享；用途=":"用户授权启动共享；用途=")+(Server?"共享":"接收"));Launch();
   }catch(Exception e){MessageBox.Show("无法启动："+e.Message,"LinkDesk");}
  }
  private void WriteConfiguration() {
    activeProfile=peers?.Session(Server)??throw new InvalidOperationException("设备列表未就绪");
+   RotateLogIfNeeded(Path.Combine(activeProfile,"linkdesk-core.log"));
    var config=Path.Combine(activeProfile,"linkdesk-server.conf");
    var mapping=InputConfiguration.Mapping(MapSuper,MapControl,MapOption,MapShift);
    var scrolling=InputConfiguration.Scrolling(InvertVertical,InvertHorizontal,VerticalSpeed,HorizontalSpeed);
@@ -426,14 +521,41 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private async Task ReadChannel(long id,CancellationToken token) {
   try {
    await Task.Delay(1200,token);
-   var client=new NamedPipeClientStream(".","deskflow-core",PipeDirection.InOut,PipeOptions.Asynchronous);
-   try{await client.ConnectAsync(7000,token);}catch{client.Dispose();throw;}
-   if(id!=generation||token.IsCancellationRequested){client.Dispose();return;}pipe=client;
-   using var reader=new StreamReader(client,Encoding.UTF8,false,4096,true);
-   async Task Send(string s){var b=Encoding.UTF8.GetBytes(s+"\n");await client.WriteAsync(b,token);await client.FlushAsync(token);}
-   await Send("hello=LinkDesk");
-   while(!token.IsCancellationRequested){var line=await reader.ReadLineAsync(token);if(line is null)break;if(line.StartsWith("versionMismatch=")){await Send("hello="+line[16..]);continue;}await Application.Current.Dispatcher.InvokeAsync(()=>{if(id==generation)Handle(line);});}
-  }catch(OperationCanceledException){}catch(Exception e){if(!token.IsCancellationRequested) _=Application.Current.Dispatcher.BeginInvoke(()=>Log("状态通道："+e.Message));}
+   for(int attempt=0;attempt<4&&!token.IsCancellationRequested&&id==generation&&desired;attempt++){
+    if(attempt>0){
+     if(child is null||child.HasExited)break;
+     await Task.Delay(500,token);
+    }
+    var client=new NamedPipeClientStream(".","deskflow-core",PipeDirection.InOut,PipeOptions.Asynchronous);
+    try{
+     await client.ConnectAsync(7000,token);
+    }catch(OperationCanceledException){
+     client.Dispose();throw;
+    }catch(Exception ex){
+     client.Dispose();
+     if(attempt==3||child is null||child.HasExited||token.IsCancellationRequested){
+      if(!token.IsCancellationRequested)_=Application.Current.Dispatcher.BeginInvoke(()=>Log("状态通道连接失败："+ex.Message));
+      return;
+     }
+     continue;
+    }
+    if(id!=generation||token.IsCancellationRequested){client.Dispose();return;}
+    pipe=client;
+    try{
+     using var reader=new StreamReader(client,Encoding.UTF8,false,4096,true);
+     async Task Send(string s){var b=Encoding.UTF8.GetBytes(s+"\n");await client.WriteAsync(b,token);await client.FlushAsync(token);}
+     await Send("hello=LinkDesk");
+     while(!token.IsCancellationRequested){var line=await reader.ReadLineAsync(token);if(line is null)break;if(line.StartsWith("versionMismatch=")){await Send("hello="+line[16..]);continue;}await Application.Current.Dispatcher.InvokeAsync(()=>{if(id==generation)Handle(line);});}
+     if(token.IsCancellationRequested||id!=generation||!desired||child is null||child.HasExited)return;
+    }catch(OperationCanceledException){throw;}
+    catch(Exception e){
+     if(!token.IsCancellationRequested)_=Application.Current.Dispatcher.BeginInvoke(()=>Log("状态通道重试："+e.Message));
+    }finally{
+     if(ReferenceEquals(pipe,client))pipe=null;
+     client.Dispose();
+    }
+   }
+  }catch(OperationCanceledException){}
  }
  internal void Handle(string message) {
   if(disposed||!desired)return;
@@ -450,13 +572,131 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(!Connected)ShowConnectionFailure();
  }
  public void Toggle()=> (Running? (Action)Stop:Start)();
- public void Stop(){
-  stopRevision++;restartPending=false;settingsPending=false;urgentRecovery=false;ResetFailure();CancelAutomaticStart();desired=false;recovery.StopSession();preferences.LastSessionRequested=false;Save();Connected=false;probe?.TrySetResult(false);
-  var p=child;if(p is null||p.HasExited){Running=false;Status="已停止";return;}
-  Log("用户请求停止核心：pid="+p.Id);SendStop();
-  _=Task.Delay(5000).ContinueWith(_=>{try{if(!p.HasExited){LogOnDispatcher("用户停止超时，终止本应用持有的核心：pid="+p.Id);p.Kill();}}catch{}Application.Current.Dispatcher.BeginInvoke(()=>{if(child==p&&!desired){Running=false;if(!identityRejected)Status="已停止";}});});Status="正在停止";
+ public void Stop() => StopInternal(byHotspotStandby:false);
+ private void StopInternal(bool byHotspotStandby){
+  stopRevision++;restartPending=false;settingsPending=false;urgentRecovery=false;ResetFailure();CancelAutomaticStart();CancelHotspotAutoStart();desired=false;recovery.StopSession();
+  if(!byHotspotStandby){
+   preferences.LastSessionRequested=false;
+   Save();
+   if(HotspotAutoEnabled&&!HotspotStandby)stoppedManuallyOnCurrentNetwork=true;
+  }
+  Connected=false;probe?.TrySetResult(false);
+  var stopStatus=byHotspotStandby?"低占用待机中":"已停止";
+  var stopDetail=byHotspotStandby?"未连接指定热点，已暂停后台发现与共享核心。":"点击启动，恢复键鼠共享。";
+  var p=child;if(p is null||p.HasExited){Running=false;UpdateDisplay(stopStatus,stopDetail);return;}
+  Log((byHotspotStandby?"热点待机请求停止核心：pid=":"用户请求停止核心：pid=")+p.Id);SendStop();
+  _=Task.Delay(5000).ContinueWith(_=>{try{if(!p.HasExited){LogOnDispatcher("停止超时，终止本应用持有的核心：pid="+p.Id);p.Kill();}}catch{}Application.Current.Dispatcher.BeginInvoke(()=>{if(child==p&&!desired){Running=false;if(!identityRejected)UpdateDisplay(stopStatus,stopDetail);}});});
+  UpdateDisplay(byHotspotStandby?"正在进入低占用待机":"正在停止",byHotspotStandby?"正在关闭连接核心与后台发现。":"正在结束共享连接。");
+ }
+ public void RefreshHotspotSnapshot(){
+  if(hotspotMonitor is not null)hotspotMonitor.RefreshNow();
+  else ApplyNetworkSnapshot(HotspotMonitor.CaptureSnapshot());
+ }
+ public void ApplyNetworkSnapshot(NetworkSnapshot snapshot){
+  if(disposed)return;
+  var oldKey=lastNetworkIdentityKey;
+  var newKey=snapshot.NetworkIdentityKey;
+  currentNetwork=snapshot;
+  Changed(nameof(CurrentNetworkSummary));
+  Changed(nameof(Address));
+  if(!string.IsNullOrEmpty(oldKey)&&oldKey!=newKey){
+   if(HotspotTemporaryOverride){
+    HotspotTemporaryOverride=false;
+    Log("网络切换，已自动清除“临时开启”，恢复热点自动策略。");
+   }
+   stoppedManuallyOnCurrentNetwork=false;
+  }
+  lastNetworkIdentityKey=newKey;
+  EvaluateHotspotState(oldKey!=newKey?"网络切换":"网络状态刷新");
+  if(!HotspotStandby&&desired&&!string.IsNullOrEmpty(oldKey)&&oldKey!=newKey){
+   RequestRecovery("网络切换");
+  }
+ }
+ public void AddCurrentHotspotRule(){
+  if(hotspotMonitor is not null){
+   var latest=HotspotMonitor.CaptureSnapshot();
+   if(latest.HasUsableNetwork){currentNetwork=latest;Changed(nameof(CurrentNetworkSummary));}
+  }
+  var candidate=HotspotPolicy.MakeRule(currentNetwork);
+  if(candidate is null){
+   MessageBox.Show("当前尚未检测到开启的移动热点或可用局域网。请先开启本机移动热点或连上目标网络后再点击添加。","LinkDesk");
+   return;
+  }
+  if(HotspotPolicy.IsDuplicateRule(candidate,HotspotRules)){
+   MessageBox.Show($"该热点或网络已在规则列表中（{candidate.Label}）。","LinkDesk");
+   return;
+  }
+  preferences.HotspotRules.Add(candidate);
+  HotspotRules.Add(candidate);
+  Save();
+  Log("已添加热点规则："+candidate.Label);
+  EvaluateHotspotState("新增热点规则");
+ }
+ public void RemoveHotspotRule(string id){
+  preferences.HotspotRules.RemoveAll(r=>r.Id==id);
+  for(int i=HotspotRules.Count-1;i>=0;i--){if(HotspotRules[i].Id==id)HotspotRules.RemoveAt(i);}
+  Save();
+  EvaluateHotspotState("移除热点规则");
+ }
+ public void EnableHotspotTemporaryOverride(){
+  HotspotTemporaryOverride=true;
+  stoppedManuallyOnCurrentNetwork=false;
+  Log("用户已临时开启共享（下次切换网络后自动恢复热点策略）。");
+  EvaluateHotspotState("临时开启");
+  if(!Running&&!desired&&SelectedDevice is not null)StartInternal(automaticByHotspot:false);
+ }
+ private void EvaluateHotspotState(string reason){
+  if(!initialized||disposed)return;
+  var eval=HotspotPolicy.Evaluate(HotspotAutoEnabled,preferences.HotspotRules,HotspotTemporaryOverride,currentNetwork);
+  HotspotStatusText=eval.Reason;
+  switch(eval.Kind){
+   case HotspotEvaluationKind.Disabled:
+    if(HotspotStandby){
+     HotspotStandby=false;
+     if(!Running&&!desired)UpdateDisplay("准备连接","选择已配对设备后启动连接。");
+     ConfigureDiscovery();
+    }
+    break;
+   case HotspotEvaluationKind.OverrideActive:
+    bool wasStandbyOverride=HotspotStandby;
+    HotspotStandby=false;
+    if(wasStandbyOverride){ConfigureDiscovery();discovery?.Refresh();}
+    break;
+   case HotspotEvaluationKind.Standby:
+    CancelHotspotAutoStart();
+    if(!HotspotStandby){
+     HotspotStandby=true;
+     Log("进入低占用待机："+eval.Reason);
+    }
+    ConfigureDiscovery();
+    if(Running||desired)StopInternal(byHotspotStandby:true);
+    else if(!identityRejected)UpdateDisplay("低占用待机中",eval.Reason);
+    break;
+   case HotspotEvaluationKind.Matched:
+    bool wasStandby=HotspotStandby;
+    HotspotStandby=false;
+    if(wasStandby){
+     Log($"检测到目标热点（{eval.MatchedRule?.Label}），退出低占用待机（{reason}）。");
+     ConfigureDiscovery();
+     discovery?.Refresh();
+    }
+    if(!Running&&!desired&&!restarting&&!stoppedManuallyOnCurrentNetwork&&SelectedDevice is not null&&DesktopReady){
+     ScheduleHotspotAutoStart();
+    }
+    break;
+  }
+ }
+ private async void ScheduleHotspotAutoStart(){
+  CancelHotspotAutoStart();
+  var cts=new CancellationTokenSource();
+  hotspotAutoStartCts=cts;
+  try{
+   await Task.Delay(hotspotAutoStartDelay,cts.Token);
+   if(disposed||cts.IsCancellationRequested||!HotspotAutoEnabled||HotspotStandby||stoppedManuallyOnCurrentNetwork||Running||desired||restarting||SelectedDevice is null||!DesktopReady)return;
+   StartInternal(automaticByHotspot:true);
+  }catch(OperationCanceledException){}
  }
  private void LogOnDispatcher(string line)=>Application.Current.Dispatcher.BeginInvoke(()=>Log(line));
  private void SendStop(){try{if(pipe?.IsConnected==true){var bytes=Encoding.UTF8.GetBytes("stop\n");pipe.Write(bytes);pipe.Flush();}}catch{}}
- public void Dispose(){if(disposed)return;CancelAutomaticStart();disposed=true;ResetFailure();desired=false;recovery.StopSession();generation++;discoveryGeneration++;discovery?.Dispose();announcement?.Dispose();if(observeSystemEvents){NetworkChange.NetworkAddressChanged-=NetworkChanged;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;}probe?.TrySetResult(false);SendStop();try{if(child is not null&&!child.HasExited&&!child.WaitForExit(5000))child.Kill();}catch{}session?.Cancel();pipe?.Dispose();child?.Dispose();}
+ public void Dispose(){if(disposed)return;CancelAutomaticStart();CancelHotspotAutoStart();disposed=true;ResetFailure();desired=false;recovery.StopSession();generation++;discoveryGeneration++;hotspotMonitor?.Dispose();discovery?.Dispose();announcement?.Dispose();if(observeSystemEvents){NetworkChange.NetworkAddressChanged-=NetworkChanged;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;}probe?.TrySetResult(false);SendStop();try{if(child is not null&&!child.HasExited&&!child.WaitForExit(5000))child.Kill();}catch{}session?.Cancel();pipe?.Dispose();child?.Dispose();}
 }

@@ -69,15 +69,48 @@ enum DiscoveryNetwork {
         guard withUnsafeMutablePointer(to: &own, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) } }) == 0 else { return nil }
         return text(own)
     }
+    static func preferredLocalAddresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(first) }
+        var prioritized: [String] = []
+        var secondary: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let item = cursor {
+            defer { cursor = item.pointee.ifa_next }
+            let ifName = String(cString: item.pointee.ifa_name)
+            guard !HotspotPolicy.isIgnoredInterface(ifName),
+                  (item.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
+                  let address = item.pointee.ifa_addr,
+                  address.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(address, socklen_t(address.pointee.sa_len), &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let value = String(cString: name)
+                guard HotspotPolicy.isUsableIPv4(value) else { continue }
+                if ifName.hasPrefix("en") {
+                    if !prioritized.contains(value) { prioritized.append(value) }
+                } else if !secondary.contains(value) && !prioritized.contains(value) {
+                    secondary.append(value)
+                }
+            }
+        }
+        return prioritized + secondary
+    }
     static func broadcasts() -> [String] {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return ["255.255.255.255"] }; defer { freeifaddrs(head) }
         var addresses = Set(["255.255.255.255"]); var current = head
         while let item = current {
             defer { current = item.pointee.ifa_next }
-            guard item.pointee.ifa_flags & UInt32(IFF_UP) != 0, item.pointee.ifa_flags & UInt32(IFF_LOOPBACK) == 0,
-                  let address = item.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET), let mask = item.pointee.ifa_netmask else { continue }
-            let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let ifName = String(cString: item.pointee.ifa_name)
+            guard !HotspotPolicy.isIgnoredInterface(ifName),
+                  item.pointee.ifa_flags & UInt32(IFF_UP) != 0,
+                  item.pointee.ifa_flags & UInt32(IFF_LOOPBACK) == 0,
+                  let address = item.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  let mask = item.pointee.ifa_netmask else { continue }
+            let addrStruct = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            guard let ipText = Self.text(addrStruct), HotspotPolicy.isUsableIPv4(ipText) else { continue }
+            let ip = addrStruct.sin_addr.s_addr
             let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
             guard netmask != 0 else { continue }
             var endpoint = sockaddr_in(); endpoint.sin_addr.s_addr = ip | ~netmask
@@ -86,15 +119,117 @@ enum DiscoveryNetwork {
         return Array(addresses)
     }
 }
+
+private enum PemCredentialLoader {
+    static func extractPemBlock(from pemText: String, markers: [(begin: String, end: String)]) -> (label: String, der: Data)? {
+        for (begin, end) in markers {
+            guard let startRange = pemText.range(of: begin),
+                  let endRange = pemText.range(of: end, range: startRange.upperBound..<pemText.endIndex) else {
+                continue
+            }
+            let body = pemText[startRange.upperBound..<endRange.lowerBound]
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            if let der = Data(base64Encoded: body), !der.isEmpty {
+                return (begin, der)
+            }
+        }
+        return nil
+    }
+
+    static func loadSigningKey(from pemURL: URL) -> (certDER: Data, privateKey: SecKey, algorithm: SecKeyAlgorithm)? {
+        guard let pemText = try? String(contentsOf: pemURL, encoding: .utf8),
+              let certBlock = extractPemBlock(from: pemText, markers: [("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----")]),
+              let cert = SecCertificateCreateWithData(nil, certBlock.der as CFData),
+              let pubKey = SecCertificateCopyKey(cert),
+              let pubAttrs = SecKeyCopyAttributes(pubKey) as? [String: Any],
+              let keyType = pubAttrs[kSecAttrKeyType as String] else {
+            return nil
+        }
+
+        guard let keyBlock = extractPemBlock(from: pemText, markers: [
+            ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"),
+            ("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"),
+            ("-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----")
+        ]) else {
+            return nil
+        }
+
+        // 支持直接 DER（PKCS#1 RSA）以及剥离 PKCS#8 PrivateKeyInfo 外壳
+        var candidates: [Data] = [keyBlock.der]
+        if keyBlock.label == "-----BEGIN PRIVATE KEY-----", let inner = unwrapPKCS8PrivateKey(keyBlock.der) {
+            candidates.insert(inner, at: 0)
+        }
+
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: keyType,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate
+        ]
+        for candidate in candidates {
+            if let secKey = SecKeyCreateWithData(candidate as CFData, attrs as CFDictionary, nil) {
+                let algorithm: SecKeyAlgorithm = SecKeyIsAlgorithmSupported(secKey, .sign, .rsaSignatureMessagePKCS1v15SHA256)
+                    ? .rsaSignatureMessagePKCS1v15SHA256
+                    : .ecdsaSignatureMessageX962SHA256
+                if SecKeyIsAlgorithmSupported(secKey, .sign, algorithm) {
+                    return (certBlock.der, secKey, algorithm)
+                }
+            }
+        }
+        return nil
+    }
+
+    // 最小化 ASN.1 DER 解析：仅用于从 PKCS#8 PrivateKeyInfo 提取内部 OCTET STRING 私钥
+    private static func readDerLength(_ bytes: [UInt8], offset: inout Int) -> Int? {
+        guard offset < bytes.count else { return nil }
+        let first = bytes[offset]; offset += 1
+        if first & 0x80 == 0 { return Int(first) }
+        let count = Int(first & 0x7f)
+        guard count > 0, count <= 4, offset + count <= bytes.count else { return nil }
+        var len = 0
+        for _ in 0..<count {
+            len = (len << 8) | Int(bytes[offset])
+            offset += 1
+        }
+        return len
+    }
+
+    private static func unwrapPKCS8PrivateKey(_ data: Data) -> Data? {
+        let bytes = [UInt8](data)
+        var idx = 0
+        guard idx < bytes.count, bytes[idx] == 0x30 else { return nil }
+        idx += 1
+        guard let seqLen = readDerLength(bytes, offset: &idx), idx + seqLen <= bytes.count else { return nil }
+        let seqEnd = idx + seqLen
+        // version INTEGER
+        guard idx < seqEnd, bytes[idx] == 0x02 else { return nil }
+        idx += 1
+        guard let verLen = readDerLength(bytes, offset: &idx), idx + verLen <= seqEnd else { return nil }
+        idx += verLen
+        // algorithmIdentifier SEQUENCE
+        guard idx < seqEnd, bytes[idx] == 0x30 else { return nil }
+        idx += 1
+        guard let algLen = readDerLength(bytes, offset: &idx), idx + algLen <= seqEnd else { return nil }
+        idx += algLen
+        // privateKey OCTET STRING
+        guard idx < seqEnd, bytes[idx] == 0x04 else { return nil }
+        idx += 1
+        guard let keyLen = readDerLength(bytes, offset: &idx), idx + keyLen <= seqEnd else { return nil }
+        return Data(bytes[idx..<(idx + keyLen)])
+    }
+}
+
 final class DiscoveryResponder {
     private let lock = NSLock()
-    private let finished = DispatchSemaphore(value: 0)
+    private let queue = DispatchQueue(label: "LinkDesk.DiscoveryResponder", qos: .utility)
     private var stopped = true
     private var descriptor: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private var closedSemaphore: DispatchSemaphore?
     private let trace: (String) -> Void
     init(trace: @escaping (String) -> Void = { _ in }) { self.trace = trace }
+
     private static func openssl(_ arguments: [String], input: Data? = nil) -> Data? {
-        // Discovery runs on long-lived worker threads; release Foundation subprocess resources per call.
+        // Fallback only when SecKey cannot parse a non-standard PEM key.
         return autoreleasepool {
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl"); p.arguments = arguments
             let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
@@ -107,64 +242,165 @@ final class DiscoveryResponder {
             } catch { return nil }
         }
     }
+
     func start(name: String, identity: URL, role: String = "server", port: UInt16 = 24801) -> Bool {
-        guard LinkConfiguration.validName(name), ["server", "client"].contains(role),
-              let cert = Self.openssl(["x509", "-in", identity.path, "-outform", "DER"]), cert.count <= 4096 else { return false }
+        stop()
+        guard LinkConfiguration.validName(name), ["server", "client"].contains(role) else { return false }
+
+        let loaded = PemCredentialLoader.loadSigningKey(from: identity)
+        let certData: Data
+        if let loaded = loaded, loaded.certDER.count <= 4096 {
+            certData = loaded.certDER
+        } else if let fallbackCert = Self.openssl(["x509", "-in", identity.path, "-outform", "DER"]), fallbackCert.count <= 4096 {
+            certData = fallbackCert
+        } else {
+            return false
+        }
+
         let fd = socket(AF_INET, SOCK_DGRAM, 0); guard fd >= 0 else { return false }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
         var endpoint = DiscoveryNetwork.endpoint("0.0.0.0", port: port)!
-        guard withUnsafePointer(to: &endpoint, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 else { Darwin.close(fd); return false }
-        var timeout = timeval(tv_sec: 0, tv_usec: 100_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        lock.lock(); descriptor = fd; stopped = false; lock.unlock()
-        DispatchQueue.global(qos: .utility).async { [self] in
-            defer { Darwin.close(fd); lock.lock(); descriptor = -1; lock.unlock(); finished.signal() }
-            var lastReply = Date.distantPast; var recent: [String: Date] = [:]
+        guard withUnsafePointer(to: &endpoint, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }) == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let closed = DispatchSemaphore(value: 0)
+        var lastReply = Date.distantPast
+        var recent: [String: Date] = [:]
+
+        lock.lock()
+        descriptor = fd
+        readSource = source
+        closedSemaphore = closed
+        stopped = false
+        lock.unlock()
+
+        source.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock(); let done = self.stopped; self.lock.unlock()
+            if done { return }
             while true {
-                lock.lock(); let done = stopped; lock.unlock(); if done { break }
                 var sender = sockaddr_in(); var length = socklen_t(MemoryLayout<sockaddr_in>.size)
                 var bytes = [UInt8](repeating: 0, count: 1024)
-                let count = withUnsafeMutablePointer(to: &sender) { ptr in ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.recvfrom(fd, &bytes, bytes.count, 0, $0, &length) } }
-                guard count > 0, count < bytes.count, let source = DiscoveryNetwork.text(sender),
-                      let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: Data(bytes.prefix(count))), query.valid,
+                let count = withUnsafeMutablePointer(to: &sender) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.recvfrom(fd, &bytes, bytes.count, 0, $0, &length)
+                    }
+                }
+                if count <= 0 { break }
+                guard count < bytes.count,
+                      let sourceIP = DiscoveryNetwork.text(sender),
+                      let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: Data(bytes.prefix(count))),
+                      query.valid,
                       query.version == 2 || (query.name == name && role == "server"),
                       let address = DiscoveryNetwork.route(to: sender) else { continue }
                 let now = Date()
-                guard now.timeIntervalSince(lastReply) >= 0.125, now.timeIntervalSince(recent[source] ?? .distantPast) >= 1 else { continue }
-                if recent.count > 256 { recent.removeAll() }; recent[source] = now; lastReply = now
+                guard now.timeIntervalSince(lastReply) >= 0.125, now.timeIntervalSince(recent[sourceIP] ?? .distantPast) >= 1 else { continue }
+                if recent.count > 256 { recent.removeAll() }
+                recent[sourceIP] = now; lastReply = now
+
                 let message = DiscoveryOffer.signedMessage(nonce: query.nonce, name: name, address: address, role: role, version: query.version)
-                guard let signature = Self.openssl(["dgst", "-sha256", "-sign", identity.path], input: message), signature.count <= 1024 else { continue }
-                let offer = DiscoveryOffer(version: query.version, nonce: query.nonce, name: name, address: address, role: role, certificate: cert.base64EncodedString(), signature: signature.base64EncodedString())
+                let signature: Data
+                if let loaded = loaded,
+                   let sig = SecKeyCreateSignature(loaded.privateKey, loaded.algorithm, message as CFData, nil) as Data?,
+                   sig.count <= 1024 {
+                    signature = sig
+                } else if let fallbackSig = Self.openssl(["dgst", "-sha256", "-sign", identity.path], input: message),
+                          fallbackSig.count <= 1024 {
+                    signature = fallbackSig
+                } else {
+                    continue
+                }
+                let offer = DiscoveryOffer(
+                    version: query.version,
+                    nonce: query.nonce,
+                    name: name,
+                    address: address,
+                    role: role,
+                    certificate: certData.base64EncodedString(),
+                    signature: signature.base64EncodedString()
+                )
                 guard let response = try? JSONEncoder().encode(offer), response.count <= 8192 else { continue }
-                _ = response.withUnsafeBytes { buffer in withUnsafePointer(to: &sender) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.sendto(fd, buffer.baseAddress, buffer.count, 0, $0, length) } } }
-                trace("Responded to discovery query")
+                _ = response.withUnsafeBytes { buffer in
+                    withUnsafePointer(to: &sender) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.sendto(fd, buffer.baseAddress, buffer.count, 0, $0, length)
+                        }
+                    }
+                }
+                self.trace("Responded to discovery query")
             }
         }
+        source.setCancelHandler { [weak self] in
+            Darwin.close(fd)
+            closed.signal()
+            guard let self = self else { return }
+            self.lock.lock()
+            if self.descriptor == fd { self.descriptor = -1 }
+            self.readSource = nil
+            self.lock.unlock()
+        }
+        source.resume()
         return true
     }
+
     func stop() {
-        lock.lock(); stopped = true; let running = descriptor >= 0; lock.unlock()
-        if running { _ = finished.wait(timeout: .now() + 2) }
+        lock.lock()
+        stopped = true
+        let source = readSource
+        let closed = closedSemaphore
+        readSource = nil
+        closedSemaphore = nil
+        lock.unlock()
+        source?.cancel()
+        if let closed = closed {
+            _ = closed.wait(timeout: .now() + 2)
+        }
     }
+
     deinit { stop() }
 }
+
 final class DiscoveryClient {
     private let lock = NSLock()
+    private let wakeup = DispatchSemaphore(value: 0)
     private var cancelled = false
-    private var requested = true
     private func done() -> Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-    func refresh() { lock.lock(); requested = true; lock.unlock() }
-    func stop() { lock.lock(); cancelled = true; lock.unlock() }
-    init(ownPin: String, lastAddress: @escaping () -> String, found: @escaping (PairedDevice) -> Void, status: @escaping (String) -> Void) {
+    func refresh() { wakeup.signal() }
+    func stop() {
+        lock.lock(); cancelled = true; lock.unlock()
+        wakeup.signal()
+    }
+    init(
+        ownPin: String,
+        lastAddress: @escaping () -> String,
+        extraTargets: @escaping () -> [String] = { [] },
+        intervalProvider: @escaping () -> TimeInterval = { 5.0 },
+        found: @escaping (PairedDevice) -> Void,
+        status: @escaping (String) -> Void
+    ) {
         DispatchQueue.global(qos: .utility).async { [self] in
             while !done() {
-                lock.lock(); requested = false; lock.unlock()
-                let devices = Self.probe(addresses: DiscoveryNetwork.broadcasts() + [lastAddress()], ownPin: ownPin, cancelled: { self.done() })
+                // 清空积压信号，准备本轮扫描
+                while wakeup.wait(timeout: .now()) == .success {}
+                let targets = DiscoveryNetwork.broadcasts() + [lastAddress()] + extraTargets()
+                let devices = Self.probe(addresses: targets, ownPin: ownPin, cancelled: { self.done() })
+                if done() { break }
                 for device in devices { found(device) }
                 status("局域网发现已开启 · 本轮发现 \(devices.count) 台电脑")
-                let deadline = Date().addingTimeInterval(5 + Double.random(in: 0...1.5))
-                while Date() < deadline && !done() {
-                    lock.lock(); let refresh = requested; lock.unlock(); if refresh { break }; usleep(150_000)
-                }
+                let baseInterval = max(3.0, intervalProvider())
+                let waitSeconds = baseInterval + Double.random(in: 0...1.5)
+                _ = wakeup.wait(timeout: .now() + waitSeconds)
             }
         }
     }
@@ -176,7 +412,7 @@ final class DiscoveryClient {
         guard withUnsafePointer(to: &local, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }) == 0 else { return [] }
         let nonce = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
         guard let data = try? JSONEncoder().encode(DiscoveryQuery(magic: "linkdesk-discover", version: 2, nonce: nonce, name: "")) else { return [] }
-        for address in Set(addresses) {
+        for address in Set(addresses.filter { !$0.isEmpty }) {
             guard var destination = DiscoveryNetwork.endpoint(address, port: port) else { continue }
             _ = data.withUnsafeBytes { bytes in withUnsafePointer(to: &destination) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.sendto(fd, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } }
         }

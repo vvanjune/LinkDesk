@@ -10,7 +10,7 @@ LINKDESK_UPSTREAM=${LINKDESK_DESKFLOW_APP:-/Applications/Deskflow.app}
 test -n "${LINKDESK_PATCHED_MAC_CORE:-}" && test -x "$LINKDESK_PATCHED_MAC_CORE" || { echo 'Set LINKDESK_PATCHED_MAC_CORE to the validated Mac display-safe core artifact.' >&2; exit 1; }
 test -x "$LINKDESK_UPSTREAM/Contents/MacOS/deskflow-core" || { echo 'Set LINKDESK_DESKFLOW_APP to the official Deskflow.app build input.' >&2; exit 1; }
 mkdir -p "$LINKDESK_APP/Contents/MacOS" "$LINKDESK_APP/Contents/Resources" "$LINKDESK_CACHE"
-swiftc -swift-version 5 -parse-as-library -O -module-cache-path "$LINKDESK_CACHE" -target arm64-apple-macosx13.0 "$LINKDESK_SOURCE/macOS/Configuration.swift" "$LINKDESK_SOURCE/macOS/Identity.swift" "$LINKDESK_SOURCE/macOS/Peers.swift" "$LINKDESK_SOURCE/macOS/Discovery.swift" "$LINKDESK_SOURCE/macOS/Lifecycle.swift" "$LINKDESK_SOURCE/macOS/LinkDesk.swift" -o "$LINKDESK_APP/Contents/MacOS/LinkDesk"
+swiftc -swift-version 5 -parse-as-library -O -module-cache-path "$LINKDESK_CACHE" -target arm64-apple-macosx13.0 "$LINKDESK_SOURCE/macOS/Configuration.swift" "$LINKDESK_SOURCE/macOS/Identity.swift" "$LINKDESK_SOURCE/macOS/Peers.swift" "$LINKDESK_SOURCE/macOS/HotspotMonitor.swift" "$LINKDESK_SOURCE/macOS/Discovery.swift" "$LINKDESK_SOURCE/macOS/Lifecycle.swift" "$LINKDESK_SOURCE/macOS/LinkDesk.swift" -o "$LINKDESK_APP/Contents/MacOS/LinkDesk"
 cp "$LINKDESK_SOURCE/assets/LinkDesk.icns" "$LINKDESK_APP/Contents/Resources/LinkDesk.icns"
 cat > "$LINKDESK_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,7 +21,7 @@ cat > "$LINKDESK_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.linkdesk.native</string>
 <key>CFBundleExecutable</key><string>LinkDesk</string>
 <key>CFBundleShortVersionString</key><string>0.4.7</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>CFBundleIconFile</key><string>LinkDesk.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>

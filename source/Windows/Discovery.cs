@@ -62,40 +62,55 @@ public sealed class DiscoveryResponder : IDisposable {
  private readonly X509Certificate2 identity;
  public DiscoveryResponder(string name,string role,string pem,int port=24801) {
   identity=X509Certificate2.CreateFromPemFile(pem,pem);
-  try{udp=new UdpClient(new IPEndPoint(IPAddress.Any,port));}catch{identity.Dispose();throw;}
+  try {
+   udp=new UdpClient(AddressFamily.InterNetwork);
+   udp.ExclusiveAddressUse=false;
+   udp.Client.SetSocketOption(SocketOptionLevel.Socket,SocketOptionName.ReuseAddress,true);
+   udp.Client.Bind(new IPEndPoint(IPAddress.Any,port));
+  } catch {
+   identity.Dispose();
+   throw;
+  }
   _=Serve(name,role,cancellation.Token);
  }
  private async Task Serve(string name,string role,CancellationToken token) {
-  using var rsa=identity.GetRSAPrivateKey();using var ec=identity.GetECDsaPrivateKey();
-  var recent=new Dictionary<IPAddress,DateTime>();var last=DateTime.MinValue;
-  while(!token.IsCancellationRequested) {
-   try {
-    var packet=await udp.ReceiveAsync(token);if(packet.Buffer.Length>1024)continue;
-    using var document=JsonDocument.Parse(packet.Buffer);var query=document.RootElement;
-    if(!query.TryGetProperty("magic",out var magic)||magic.GetString()!="linkdesk-discover"||!query.TryGetProperty("version",out var version)||version.GetInt32()!=2||
-       !query.TryGetProperty("nonce",out var challenge))continue;
-    var nonce=challenge.GetString()??"";if(!System.Text.RegularExpressions.Regex.IsMatch(nonce,"^[a-f0-9]{64}$"))continue;
-    var now=DateTime.UtcNow;var source=packet.RemoteEndPoint.Address;
-    if((now-last).TotalMilliseconds<125||recent.TryGetValue(source,out var before)&&(now-before).TotalSeconds<1)continue;
-    if(recent.Count>256)recent.Clear();recent[source]=now;last=now;
-    using var route=new Socket(AddressFamily.InterNetwork,SocketType.Dgram,ProtocolType.Udp);route.Connect(packet.RemoteEndPoint);
-    var address=((IPEndPoint)route.LocalEndPoint!).Address.ToString();
-    var offer=new DiscoveryOffer{magic="linkdesk-offer",version=2,nonce=nonce,name=name,address=address,port=24800,platform="Windows",role=role,certificate=Convert.ToBase64String(identity.RawData)};
-    var data=DiscoveryVerifier.Message(offer);
-    var signature=rsa is not null?rsa.SignData(data,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1):ec!.SignData(data,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
-    offer.signature=Convert.ToBase64String(signature);
-    await udp.SendAsync(JsonSerializer.SerializeToUtf8Bytes(offer),packet.RemoteEndPoint,token);
-   }catch(OperationCanceledException){break;}catch(ObjectDisposedException){break;}catch(Exception){if(token.IsCancellationRequested)break;}
+  try {
+   using var rsa=identity.GetRSAPrivateKey();using var ec=identity.GetECDsaPrivateKey();
+   var recent=new Dictionary<IPAddress,DateTime>();var last=DateTime.MinValue;
+   while(!token.IsCancellationRequested) {
+    try {
+     var packet=await udp.ReceiveAsync(token);if(packet.Buffer.Length>1024)continue;
+     using var document=JsonDocument.Parse(packet.Buffer);var query=document.RootElement;
+     if(!query.TryGetProperty("magic",out var magic)||magic.GetString()!="linkdesk-discover"||!query.TryGetProperty("version",out var version)||version.GetInt32()!=2||
+        !query.TryGetProperty("nonce",out var challenge))continue;
+     var nonce=challenge.GetString()??"";if(!System.Text.RegularExpressions.Regex.IsMatch(nonce,"^[a-f0-9]{64}$"))continue;
+     var now=DateTime.UtcNow;var source=packet.RemoteEndPoint.Address;
+     if((now-last).TotalMilliseconds<125||recent.TryGetValue(source,out var before)&&(now-before).TotalSeconds<1)continue;
+     if(recent.Count>256)recent.Clear();recent[source]=now;last=now;
+     using var route=new Socket(AddressFamily.InterNetwork,SocketType.Dgram,ProtocolType.Udp);route.Connect(packet.RemoteEndPoint);
+     var address=((IPEndPoint)route.LocalEndPoint!).Address.ToString();
+     var offer=new DiscoveryOffer{magic="linkdesk-offer",version=2,nonce=nonce,name=name,address=address,port=24800,platform="Windows",role=role,certificate=Convert.ToBase64String(identity.RawData)};
+     var data=DiscoveryVerifier.Message(offer);
+     var signature=rsa is not null?rsa.SignData(data,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1):ec!.SignData(data,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
+     offer.signature=Convert.ToBase64String(signature);
+     await udp.SendAsync(JsonSerializer.SerializeToUtf8Bytes(offer),packet.RemoteEndPoint,token);
+    }catch(OperationCanceledException){break;}catch(ObjectDisposedException){break;}catch(Exception){if(token.IsCancellationRequested)break;}
+   }
+  } finally {
+   try { identity.Dispose(); } catch { }
   }
-  identity.Dispose();
  }
- public void Dispose(){cancellation.Cancel();udp.Dispose();}
+ public void Dispose(){cancellation.Cancel();try{udp.Dispose();}catch{}}
 }
 public sealed class DiscoveryClient : IDisposable {
  private readonly CancellationTokenSource cancellation=new();
- private int refresh=1;
- public void Refresh()=>Interlocked.Exchange(ref refresh,1);
- public DiscoveryClient(string ownPin,Func<string> lastAddress,Action<PairedDevice> found,Action<string> status) {
+ private readonly SemaphoreSlim wakeup=new(0,1);
+ private readonly Func<IEnumerable<string>> extraTargets;
+ private readonly Func<TimeSpan> intervalProvider;
+ public void Refresh(){try{if(wakeup.CurrentCount==0)wakeup.Release();}catch(ObjectDisposedException){}}
+ public DiscoveryClient(string ownPin,Func<string> lastAddress,Action<PairedDevice> found,Action<string> status,Func<IEnumerable<string>>? extraTargets=null,Func<TimeSpan>? intervalProvider=null) {
+  this.extraTargets=extraTargets??(()=>Array.Empty<string>());
+  this.intervalProvider=intervalProvider??(()=>TimeSpan.FromSeconds(5));
   _=Run(ownPin,lastAddress,found,status,cancellation.Token);
  }
  public static async Task<List<PairedDevice>> Probe(IEnumerable<IPEndPoint> destinations,string ownPin,CancellationToken token) {
@@ -119,24 +134,30 @@ public sealed class DiscoveryClient : IDisposable {
  private async Task Run(string ownPin,Func<string> lastAddress,Action<PairedDevice> found,Action<string> status,CancellationToken token) {
   while(!token.IsCancellationRequested) {
    try {
-    Interlocked.Exchange(ref refresh,0);
+    while(wakeup.Wait(0)){}
     var addresses=BroadcastAddresses().ToList();
     if(IPAddress.TryParse(lastAddress(),out var previous)&&previous.AddressFamily==AddressFamily.InterNetwork)addresses.Insert(0,previous);
+    foreach(var extra in extraTargets()){
+     if(IPAddress.TryParse(extra,out var ip)&&ip.AddressFamily==AddressFamily.InterNetwork)addresses.Insert(0,ip);
+    }
     var devices=await Probe(addresses.Distinct().Select(a=>new IPEndPoint(a,24801)),ownPin,token);
+    if(token.IsCancellationRequested)break;
     foreach(var device in devices)found(device);
     status($"局域网发现已开启 · 本轮发现 {devices.Count} 台电脑");
-    var end=DateTime.UtcNow.AddMilliseconds(5000+Random.Shared.Next(1500));
-    while(DateTime.UtcNow<end&&Volatile.Read(ref refresh)==0)await Task.Delay(150,token);
-   }catch(OperationCanceledException){break;}catch(Exception){status("局域网发现暂不可用，可手动添加设备。");try{await Task.Delay(3000,token);}catch(OperationCanceledException){break;}}
+    var baseDelay=intervalProvider();
+    if(baseDelay<TimeSpan.FromSeconds(3))baseDelay=TimeSpan.FromSeconds(3);
+    var wait=baseDelay+TimeSpan.FromMilliseconds(Random.Shared.Next(1500));
+    await wakeup.WaitAsync(wait,token);
+   }catch(OperationCanceledException){break;}catch(ObjectDisposedException){break;}catch(Exception){status("局域网发现暂不可用，可手动添加设备。");try{await Task.Delay(3000,token);}catch(OperationCanceledException){break;}}
   }
  }
  private static IEnumerable<IPAddress> BroadcastAddresses() {
-  foreach(var adapter in NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up))
-   foreach(var entry in adapter.GetIPProperties().UnicastAddresses.Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&!IPAddress.IsLoopback(a.Address))) {
+  foreach(var adapter in NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up&&n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)))
+   foreach(var entry in adapter.GetIPProperties().UnicastAddresses.Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&HotspotPolicy.IsUsableIPv4(a.Address.ToString()))) {
     var ip=entry.Address.GetAddressBytes();var mask=entry.IPv4Mask.GetAddressBytes();
     if(ip.Length==4&&mask.Length==4&&mask.Any(b=>b!=0))yield return new IPAddress(ip.Zip(mask,(a,m)=>(byte)(a|~m)).ToArray());
    }
   yield return IPAddress.Broadcast;
  }
- public void Dispose(){cancellation.Cancel();}
+ public void Dispose(){cancellation.Cancel();try{wakeup.Dispose();}catch{}}
 }
