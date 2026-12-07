@@ -22,8 +22,61 @@ public sealed class DiscoveryOffer {
  public int port {get;set;}
  public string platform {get;set;}="unknown";
  public string role {get;set;}="server";
+ public string? layout {get;set;}
  public string certificate {get;set;}="";
  public string signature {get;set;}="";
+}
+public sealed class LayoutSyncPacket {
+ public string magic {get;set;}="linkdesk-layout";
+ public int version {get;set;}=1;
+ public string nonce {get;set;}="";
+ public long timestamp {get;set;}
+ public string senderRole {get;set;}="server";
+ public string layout {get;set;}="right";
+ public string certificate {get;set;}="";
+ public string signature {get;set;}="";
+}
+public static class LayoutSyncCodec {
+ public static byte[] Message(string nonce,long timestamp,string senderRole,string layout)=>Encoding.UTF8.GetBytes($"LinkDeskLayout/1\n{nonce}\n{timestamp}\n{senderRole}\n{layout}\n");
+ public static bool ValidLayout(string? value)=>value is "up" or "down" or "left" or "right";
+ public static (string Fingerprint,string SenderRole,string Layout,string Nonce)? Authenticate(LayoutSyncPacket packet,long? nowUnix=null) {
+  try {
+   long now=nowUnix??DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+   if(packet.magic!="linkdesk-layout"||packet.version!=1||
+      !System.Text.RegularExpressions.Regex.IsMatch(packet.nonce,"^[a-f0-9]{64}$")||
+      Math.Abs(now-packet.timestamp)>120||
+      packet.senderRole is not ("server" or "client")||
+      !ValidLayout(packet.layout)||
+      packet.certificate.Length>6000||packet.signature.Length>1500)return null;
+   var raw=Convert.FromBase64String(packet.certificate);if(raw.Length>4096)return null;
+   using var cert=X509CertificateLoader.LoadCertificate(raw);
+   var signature=Convert.FromBase64String(packet.signature);var message=Message(packet.nonce,packet.timestamp,packet.senderRole,packet.layout);
+   using var rsa=cert.GetRSAPublicKey();using var ec=cert.GetECDsaPublicKey();
+   bool valid=rsa is not null?rsa.VerifyData(message,signature,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1):
+    ec is not null&&ec.VerifyData(message,signature,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
+   if(!valid)return null;
+   return (Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant(),packet.senderRole,packet.layout,packet.nonce);
+  }catch{return null;}
+ }
+ public static async Task Send(string layout,string senderRole,string pemPath,IEnumerable<string> targets,int port=24801) {
+  if(!ValidLayout(layout)||senderRole is not ("server" or "client"))return;
+  var endpoints=targets.Where(t=>!string.IsNullOrWhiteSpace(t)).Select(t=>IPAddress.TryParse(t.Trim(),out var ip)&&ip.AddressFamily==AddressFamily.InterNetwork?new IPEndPoint(ip,port):null).Where(ep=>ep is not null).Cast<IPEndPoint>().Distinct().ToArray();
+  if(endpoints.Length==0)return;
+  try {
+   using var id=X509Certificate2.CreateFromPemFile(pemPath,pemPath);
+   using var rsa=id.GetRSAPrivateKey();using var ec=id.GetECDsaPrivateKey();
+   if(rsa is null&&ec is null)return;
+   var nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+   long ts=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+   var msg=Message(nonce,ts,senderRole,layout);
+   var sig=rsa is not null?rsa.SignData(msg,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1):ec!.SignData(msg,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
+   var packet=new LayoutSyncPacket{nonce=nonce,timestamp=ts,senderRole=senderRole,layout=layout,certificate=Convert.ToBase64String(id.RawData),signature=Convert.ToBase64String(sig)};
+   var bytes=JsonSerializer.SerializeToUtf8Bytes(packet);
+   if(bytes.Length>8192)return;
+   using var udp=new UdpClient(AddressFamily.InterNetwork);
+   foreach(var ep in endpoints){try{await udp.SendAsync(bytes,ep);}catch{}}
+  }catch{}
+ }
 }
 public static class DiscoveryVerifier {
  public static byte[] Message(DiscoveryOffer offer)=>Encoding.UTF8.GetBytes(offer.version==1?
@@ -45,7 +98,7 @@ public static class DiscoveryVerifier {
     ec is not null&&ec.VerifyData(message,signature,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
    if(!valid)return null;
    return new PairedDevice{Fingerprint=Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant(),Name=offer.name,Address=offer.address,
-    Platform=offer.version==2?offer.platform:"unknown",Role=offer.version==2?offer.role:"server",LastSeen=DateTimeOffset.UtcNow.ToUnixTimeSeconds()};
+    Platform=offer.version==2?offer.platform:"unknown",Role=offer.version==2?offer.role:"server",PeerLayout=LayoutSyncCodec.ValidLayout(offer.layout)?offer.layout:null,LastSeen=DateTimeOffset.UtcNow.ToUnixTimeSeconds()};
   }catch{return null;}
  }
  // Version 1 compatibility checks require exactly one selected pin; multi-pin inputs are rejected.
@@ -60,7 +113,11 @@ public sealed class DiscoveryResponder : IDisposable {
  private readonly CancellationTokenSource cancellation=new();
  private readonly UdpClient udp;
  private readonly X509Certificate2 identity;
- public DiscoveryResponder(string name,string role,string pem,int port=24801) {
+ private readonly Func<string?> layoutProvider;
+ private readonly Action<string,string,string>? onLayoutSync;
+ public DiscoveryResponder(string name,string role,string pem,int port=24801,Func<string?>? layoutProvider=null,Action<string,string,string>? onLayoutSync=null) {
+  this.layoutProvider=layoutProvider??(()=>null);
+  this.onLayoutSync=onLayoutSync;
   identity=X509Certificate2.CreateFromPemFile(pem,pem);
   try {
    udp=new UdpClient(AddressFamily.InterNetwork);
@@ -77,11 +134,21 @@ public sealed class DiscoveryResponder : IDisposable {
   try {
    using var rsa=identity.GetRSAPrivateKey();using var ec=identity.GetECDsaPrivateKey();
    var recent=new Dictionary<IPAddress,DateTime>();var last=DateTime.MinValue;
+   var seenLayoutNonces=new HashSet<string>(StringComparer.Ordinal);
    while(!token.IsCancellationRequested) {
     try {
-     var packet=await udp.ReceiveAsync(token);if(packet.Buffer.Length>1024)continue;
+     var packet=await udp.ReceiveAsync(token);if(packet.Buffer.Length>8192)continue;
      using var document=JsonDocument.Parse(packet.Buffer);var query=document.RootElement;
-     if(!query.TryGetProperty("magic",out var magic)||magic.GetString()!="linkdesk-discover"||!query.TryGetProperty("version",out var version)||version.GetInt32()!=2||
+     var magicStr=query.TryGetProperty("magic",out var magic)?magic.GetString():null;
+     if(magicStr=="linkdesk-layout") {
+      var layoutPacket=JsonSerializer.Deserialize<LayoutSyncPacket>(packet.Buffer);
+      if(layoutPacket is not null&&LayoutSyncCodec.Authenticate(layoutPacket) is {} parsed&&seenLayoutNonces.Add(parsed.Nonce)) {
+       if(seenLayoutNonces.Count>512)seenLayoutNonces.Clear();
+       onLayoutSync?.Invoke(parsed.Fingerprint,parsed.SenderRole,parsed.Layout);
+      }
+      continue;
+     }
+     if(packet.Buffer.Length>1024||magicStr!="linkdesk-discover"||!query.TryGetProperty("version",out var version)||version.GetInt32()!=2||
         !query.TryGetProperty("nonce",out var challenge))continue;
      var nonce=challenge.GetString()??"";if(!System.Text.RegularExpressions.Regex.IsMatch(nonce,"^[a-f0-9]{64}$"))continue;
      var now=DateTime.UtcNow;var source=packet.RemoteEndPoint.Address;
@@ -89,7 +156,7 @@ public sealed class DiscoveryResponder : IDisposable {
      if(recent.Count>256)recent.Clear();recent[source]=now;last=now;
      using var route=new Socket(AddressFamily.InterNetwork,SocketType.Dgram,ProtocolType.Udp);route.Connect(packet.RemoteEndPoint);
      var address=((IPEndPoint)route.LocalEndPoint!).Address.ToString();
-     var offer=new DiscoveryOffer{magic="linkdesk-offer",version=2,nonce=nonce,name=name,address=address,port=24800,platform="Windows",role=role,certificate=Convert.ToBase64String(identity.RawData)};
+     var offer=new DiscoveryOffer{magic="linkdesk-offer",version=2,nonce=nonce,name=name,address=address,port=24800,platform="Windows",role=role,layout=role=="server"?layoutProvider():null,certificate=Convert.ToBase64String(identity.RawData)};
      var data=DiscoveryVerifier.Message(offer);
      var signature=rsa is not null?rsa.SignData(data,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1):ec!.SignData(data,HashAlgorithmName.SHA256,DSASignatureFormat.Rfc3279DerSequence);
      offer.signature=Convert.ToBase64String(signature);

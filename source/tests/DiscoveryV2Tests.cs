@@ -34,6 +34,16 @@ class DiscoveryV2Tests {
   offer.name="Other-Name";Check(DiscoveryVerifier.Authenticate(offer,nonce,IPAddress.Loopback) is null,"tampered name accepted");offer.name="Same-Name";
   Check(DiscoveryVerifier.Authenticate(offer,nonce,IPAddress.Parse("127.0.0.2")) is null,"forwarded source accepted");
   offer.signature=Convert.ToBase64String(new byte[256]);Check(DiscoveryVerifier.Authenticate(offer,nonce,IPAddress.Loopback) is null,"forged signature accepted");
+  var layoutOffer=new DiscoveryOffer{magic="linkdesk-offer",version=2,nonce=nonce,name="Same-Name",address=address,port=24800,platform="Windows",role="server",layout="up",certificate=Convert.ToBase64String(cert.RawData)};
+  layoutOffer.signature=Convert.ToBase64String(rsa.SignData(DiscoveryVerifier.Message(layoutOffer),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1));
+  Check(DiscoveryVerifier.Authenticate(layoutOffer,nonce,IPAddress.Loopback)?.PeerLayout=="up","offer layout not propagated");
+  long nowTs=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+  var syncSig=rsa.SignData(LayoutSyncCodec.Message(nonce,nowTs,"client","down"),HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+  var syncPacket=new LayoutSyncPacket{nonce=nonce,timestamp=nowTs,senderRole="client",layout="down",certificate=Convert.ToBase64String(cert.RawData),signature=Convert.ToBase64String(syncSig)};
+  Check(LayoutSyncCodec.Authenticate(syncPacket,nowTs)?.Layout=="down","valid layout sync rejected");
+  Check(LayoutSyncCodec.Authenticate(syncPacket,nowTs+300) is null,"stale layout sync accepted");
+  syncPacket.senderRole="server";
+  Check(LayoutSyncCodec.Authenticate(syncPacket,nowTs) is null,"tampered layout sync role accepted");
   Console.WriteLine("Discovery v2 checks passed: signed OS/role/name, current nonce, source address and forgery rejection.");
  }
 }

@@ -70,11 +70,25 @@ index 7c95626..91519b7 100644
    m_computer->mouseWheel(xDelta, yDelta);
  }
  
+diff --git a/src/lib/common/Settings.cpp b/src/lib/common/Settings.cpp
+index 67afc21..650561e 100644
+--- a/src/lib/common/Settings.cpp
++++ b/src/lib/common/Settings.cpp
+@@ -354,7 +354,8 @@ QVariant Settings::defaultValue(const QString &key)
+   if (key == Daemon::LogFile)
+     return QStringLiteral("%1/%2-daemon.log").arg(Settings::settingsPath(), kAppId);
+ 
+-  if (key == Client::YScrollScale || key == Client::XScrollScale)
++  if (key == Client::YScrollScale || key == Client::XScrollScale || key == Core::MacTrackpadYScrollScale ||
++      key == Core::MacTrackpadXScrollScale || key == Core::MacRemotePointerScale)
+     return 1.0;
+ 
+   if (key == Server::Protocol)
 diff --git a/src/lib/common/Settings.h b/src/lib/common/Settings.h
-index e358043..a6f3b68 100644
+index e358043..0f61216 100644
 --- a/src/lib/common/Settings.h
 +++ b/src/lib/common/Settings.h
-@@ -53,6 +53,10 @@ public:
+@@ -53,6 +53,13 @@ public:
      inline static const auto LastVersion = QStringLiteral("core/lastVersion");
      inline static const auto Port = QStringLiteral("core/port");
      inline static const auto PreventSleep = QStringLiteral("core/preventSleep");
@@ -82,10 +96,13 @@ index e358043..a6f3b68 100644
 +    inline static const auto MacScreenSaverSync = QStringLiteral("core/macScreenSaverSync");
 +    inline static const auto MacInvertTrackpadYScroll = QStringLiteral("core/macInvertTrackpadYScroll");
 +    inline static const auto MacInvertTrackpadXScroll = QStringLiteral("core/macInvertTrackpadXScroll");
++    inline static const auto MacTrackpadYScrollScale = QStringLiteral("core/macTrackpadYScrollScale");
++    inline static const auto MacTrackpadXScrollScale = QStringLiteral("core/macTrackpadXScrollScale");
++    inline static const auto MacRemotePointerScale = QStringLiteral("core/macRemotePointerScale");
      inline static const auto ProcessMode = QStringLiteral("core/processMode");
      inline static const auto ComputerName = QStringLiteral("core/computerName");
      inline static const auto Display = QStringLiteral("core/display");
-@@ -285,6 +289,10 @@ private:
+@@ -285,6 +292,13 @@ private:
      , Core::LastVersion
      , Core::Port
      , Core::PreventSleep
@@ -93,10 +110,13 @@ index e358043..a6f3b68 100644
 +    , Core::MacScreenSaverSync
 +    , Core::MacInvertTrackpadYScroll
 +    , Core::MacInvertTrackpadXScroll
++    , Core::MacTrackpadYScrollScale
++    , Core::MacTrackpadXScrollScale
++    , Core::MacRemotePointerScale
      , Core::ProcessMode
      , Core::EnableEnterCommand
      , Core::EnableExitCommand
-@@ -346,6 +354,10 @@ private:
+@@ -346,6 +360,10 @@ private:
      , Gui::ShowVersionInTitle
      , Gui::IgnoreMissingKeyboardLayouts
      , Core::PreventSleep
@@ -155,7 +175,7 @@ index 0000000..1774465
 +  bool m_requested = false;
 +};
 diff --git a/src/lib/platform/OSXComputer.h b/src/lib/platform/OSXComputer.h
-index 4a35070..1ed4bed 100644
+index 4a35070..2e96382 100644
 --- a/src/lib/platform/OSXComputer.h
 +++ b/src/lib/platform/OSXComputer.h
 @@ -38,6 +38,7 @@ class Mutex;
@@ -174,7 +194,7 @@ index 4a35070..1ed4bed 100644
  
    IEventQueue *getEvents() const
    {
-@@ -286,6 +288,12 @@ private:
+@@ -286,6 +288,17 @@ private:
    CFRunLoopRef m_pmRunloop;
    io_connect_t m_pmRootPort;
    IOPMAssertionID m_userActivityAssertionID = kIOPMNullAssertionID;
@@ -184,24 +204,30 @@ index 4a35070..1ed4bed 100644
 +  bool m_screensaverDisabled = false;
 +  bool m_invertTrackpadYScroll = false;
 +  bool m_invertTrackpadXScroll = false;
++  double m_trackpadYScrollScale = 1.0;
++  double m_trackpadXScrollScale = 1.0;
++  double m_remotePointerScale = 1.0;
++  double m_pointerRemX = 0.0;
++  double m_pointerRemY = 0.0;
  
    // hot key stuff
    HotKeyMap m_hotKeys;
 diff --git a/src/lib/platform/OSXComputer.mm b/src/lib/platform/OSXComputer.mm
-index a09d3f4..a6587bf 100644
+index a09d3f4..eed0a8d 100644
 --- a/src/lib/platform/OSXComputer.mm
 +++ b/src/lib/platform/OSXComputer.mm
-@@ -34,6 +34,9 @@
+@@ -34,6 +34,10 @@
  #include "platform/OSXScreenSaver.h"
  
  #include <AppKit/NSEvent.h>
 +#include <AppKit/NSWorkspace.h>
 +#include "platform/DisplayWakePolicy.h"
++#include <cmath>
 +#include <mutex>
  #include <AvailabilityMacros.h>
  #include <IOKit/hidsystem/event_status_driver.h>
  #include <dispatch/dispatch.h>
-@@ -82,6 +85,18 @@ static inline bool needsEventNumber()
+@@ -82,6 +86,18 @@ static inline bool needsEventNumber()
  
  bool OSXComputer::s_testedForGHOM = false;
  bool OSXComputer::s_hasGHOM = false;
@@ -220,7 +246,7 @@ index a09d3f4..a6587bf 100644
  
  OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync)
      : PlatformComputer(events),
-@@ -182,10 +197,41 @@ static inline bool needsEventNumber()
+@@ -182,10 +198,51 @@ static inline bool needsEventNumber()
  
    // install the platform event queue
    m_events->adoptBuffer(new OSXEventQueueBuffer(m_events));
@@ -247,6 +273,16 @@ index a09d3f4..a6587bf 100644
 +      m_invertTrackpadYScroll ? "enabled" : "disabled",
 +      m_invertTrackpadXScroll ? "enabled" : "disabled"
 +  );
++  auto clampScale = [](double v, double lo, double hi) {
++    return (std::isfinite(v) && v >= lo && v <= hi) ? v : 1.0;
++  };
++  m_trackpadYScrollScale = clampScale(Settings::value(Settings::Core::MacTrackpadYScrollScale).toDouble(), 0.1, 10.0);
++  m_trackpadXScrollScale = clampScale(Settings::value(Settings::Core::MacTrackpadXScrollScale).toDouble(), 0.1, 10.0);
++  m_remotePointerScale = clampScale(Settings::value(Settings::Core::MacRemotePointerScale).toDouble(), 0.1, 10.0);
++  LOG_INFO(
++      "LinkDesk trackpad scale: y=%.2f x=%.2f pointer=%.2f",
++      m_trackpadYScrollScale, m_trackpadXScrollScale, m_remotePointerScale
++  );
  }
  
  OSXComputer::~OSXComputer()
@@ -262,7 +298,7 @@ index a09d3f4..a6587bf 100644
    disable();
  
    m_events->adoptBuffer(nullptr);
-@@ -802,12 +848,8 @@ static inline bool needsEventNumber()
+@@ -802,12 +859,8 @@ static inline bool needsEventNumber()
      // reset buttons
      m_buttonState.reset();
  
@@ -277,7 +313,7 @@ index a09d3f4..a6587bf 100644
  
      avoidSupression();
    }
-@@ -857,20 +899,26 @@ static inline bool needsEventNumber()
+@@ -857,20 +910,26 @@ static inline bool needsEventNumber()
  void OSXComputer::openScreensaver(bool notify)
  {
    m_screensaverNotify = notify;
@@ -306,7 +342,31 @@ index a09d3f4..a6587bf 100644
    if (activate) {
      m_screensaver->activate();
    } else {
-@@ -1699,12 +1747,25 @@ static inline bool needsEventNumber()
+@@ -990,6 +1049,8 @@ static inline bool needsEventNumber()
+ bool OSXComputer::onMouseMove(CGEventRef event)
+ {
+   if (m_isOnComputer) {
++    m_pointerRemX = 0.0;
++    m_pointerRemY = 0.0;
+     // motion on primary computer.  the event may have been queued a while, so
+     // query the live cursor position rather than the stale event position.
+     CGEventRef posEvent = CGEventCreate(NULL);
+@@ -1016,6 +1077,14 @@ static inline bool needsEventNumber()
+     // raw deltas from the event instead of diffing position.
+     int32_t dx = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+     int32_t dy = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
++    if (m_remotePointerScale != 1.0) {
++      const double scaledX = static_cast<double>(dx) * m_remotePointerScale + m_pointerRemX;
++      const double scaledY = static_cast<double>(dy) * m_remotePointerScale + m_pointerRemY;
++      dx = static_cast<int32_t>(std::trunc(scaledX));
++      dy = static_cast<int32_t>(std::trunc(scaledY));
++      m_pointerRemX = scaledX - static_cast<double>(dx);
++      m_pointerRemY = scaledY - static_cast<double>(dy);
++    }
+ 
+     LOG_VERBOSE("mouse delta %+d,%+d", dx, dy);
+ 
+@@ -1699,12 +1768,33 @@ static inline bool needsEventNumber()
      // the move below instead of returning (leaking) it to local apps.
      computer->onMouseMove(event);
      break;
@@ -329,6 +389,14 @@ index a09d3f4..a6587bf 100644
 +      }
 +      if (computer->m_invertTrackpadXScroll) {
 +        xDelta = -xDelta;
++      }
++      if (yDelta != 0 && computer->m_trackpadYScrollScale != 1.0) {
++        const int32_t scaled = static_cast<int32_t>(std::lround(static_cast<double>(yDelta) * computer->m_trackpadYScrollScale));
++        yDelta = scaled != 0 ? scaled : (yDelta > 0 ? 1 : -1);
++      }
++      if (xDelta != 0 && computer->m_trackpadXScrollScale != 1.0) {
++        const int32_t scaled = static_cast<int32_t>(std::lround(static_cast<double>(xDelta) * computer->m_trackpadXScrollScale));
++        xDelta = scaled != 0 ? scaled : (xDelta > 0 ? 1 : -1);
 +      }
 +    }
 +    computer->onMouseWheel(xDelta, yDelta);

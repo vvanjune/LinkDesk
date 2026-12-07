@@ -41,7 +41,7 @@ public partial class MainWindow : Window {
   tray.ContextMenuStrip=menu;tray.DoubleClick+=(_,_)=>Dispatcher.Invoke(()=>{Show();Activate();});Closing+=OnClosing;
  }
  private void Model_PropertyChanged(object? sender,PropertyChangedEventArgs e){
-  if(e.PropertyName is nameof(LinkModel.Layout) or nameof(LinkModel.Server) or nameof(LinkModel.Running) or nameof(LinkModel.SelectedDevice) or nameof(LinkModel.LocalName)){
+  if(e.PropertyName is nameof(LinkModel.Layout) or nameof(LinkModel.Server) or nameof(LinkModel.Running) or nameof(LinkModel.SelectedDevice) or nameof(LinkModel.LocalName) or nameof(LinkModel.CanArrangeLayout)){
    Dispatcher.BeginInvoke(UpdateArrangementCanvas);
   }
  }
@@ -121,64 +121,66 @@ public partial class MainWindow : Window {
    box.BorderBrush=highlighted?AccentBrush:SlotBorderBrush;
    box.BorderThickness=new Thickness(highlighted?2:1.2);
    box.Background=highlighted?AccentSoftBrush:SlotBgBrush;
-   box.Cursor=Model.CanMap?Cursors.Hand:Cursors.Arrow;
-   label.Text=Model.CanMap?"放到"+LayoutLabel(dir):LayoutLabel(dir);
-   label.Foreground=highlighted?AccentBrush:MutedTextBrush;
+    box.Cursor=Model.CanArrangeLayout?Cursors.Hand:Cursors.Arrow;
+    label.Text=Model.CanArrangeLayout?"放到"+LayoutLabel(dir):LayoutLabel(dir);
+    label.Foreground=highlighted?AccentBrush:MutedTextBrush;
+   }
+   Point peerCenter;
+   if(draggingPeer){
+    peerCenter=new Point(Canvas.GetLeft(PeerCard)+PeerCard.Width/2,Canvas.GetTop(PeerCard)+PeerCard.Height/2);
+   }else{
+    peerCenter=SlotCenter(active,w,h);
+    Canvas.SetLeft(PeerCard,peerCenter.X-PeerCard.Width/2);
+    Canvas.SetTop(PeerCard,peerCenter.Y-PeerCard.Height/2);
+   }
+   PeerCard.Cursor=Model.CanArrangeLayout?Cursors.SizeAll:Cursors.Arrow;
+   PeerCard.BorderBrush=draggingPeer?AccentBrush:CardBorderBrush;
+   PeerCard.BorderThickness=new Thickness(draggingPeer?2:1.5);
+   string effective=hoverLayout??active;
+   LayoutArrowText.Text=(effective is "up" or "down")?"⇅":"⇄";
+   Canvas.SetLeft(LayoutArrowBadge,(center.X+peerCenter.X)/2-LayoutArrowBadge.Width/2);
+   Canvas.SetTop(LayoutArrowBadge,(center.Y+peerCenter.Y)/2-LayoutArrowBadge.Height/2);
+   LayoutCanvasHint.Text=!Model.CanArrangeLayout
+    ?"请先到“配对设备”选择另一台电脑，即可拖动调整相对位置。"
+    :(Model.Server
+     ?"按住另一台电脑拖动到本机的上、下、左、右即可调整相对位置（开启共享中也可直接拖动），两端自动同步并应用。"
+     :"按住另一台电脑拖动即可同步调整相对位置（开启共享中也可直接拖动，需共享端在线以实时生效）。");
   }
-  Point peerCenter;
-  if(draggingPeer){
-   peerCenter=new Point(Canvas.GetLeft(PeerCard)+PeerCard.Width/2,Canvas.GetTop(PeerCard)+PeerCard.Height/2);
-  }else{
-   peerCenter=SlotCenter(active,w,h);
-   Canvas.SetLeft(PeerCard,peerCenter.X-PeerCard.Width/2);
-   Canvas.SetTop(PeerCard,peerCenter.Y-PeerCard.Height/2);
+  private void Slot_MouseLeftButtonUp(object s,MouseButtonEventArgs e){
+   if(!Model.CanArrangeLayout||s is not Border {Tag:string dir})return;
+   Model.ApplyLayoutFromUser(dir);
+   UpdateArrangementCanvas();
   }
-  PeerCard.Cursor=Model.CanMap?Cursors.SizeAll:Cursors.Arrow;
-  PeerCard.BorderBrush=draggingPeer?AccentBrush:CardBorderBrush;
-  PeerCard.BorderThickness=new Thickness(draggingPeer?2:1.5);
-  string effective=hoverLayout??active;
-  LayoutArrowText.Text=(effective is "up" or "down")?"⇅":"⇄";
-  Canvas.SetLeft(LayoutArrowBadge,(center.X+peerCenter.X)/2-LayoutArrowBadge.Width/2);
-  Canvas.SetTop(LayoutArrowBadge,(center.Y+peerCenter.Y)/2-LayoutArrowBadge.Height/2);
-  LayoutCanvasHint.Text=Model.Server
-   ?(Model.Running?"正在运行中拖动另一台电脑也会自动保存并重新加载连接；或直接点击虚线框切换。":"按住另一台电脑拖动到本机的上、下、左、右即可切换跨屏方向（或直接点击虚线框），修改后自动应用。")
-   :$"当前为接收端：另一台电脑在本机{LayoutLabel(active)}（屏幕位置由共享键鼠的电脑设置）。";
- }
- private void Slot_MouseLeftButtonUp(object s,MouseButtonEventArgs e){
-  if(!Model.CanMap||s is not Border {Tag:string dir})return;
-  if(Model.Layout!=dir){Model.Layout=dir;Model.SaveAndApply();}
-  UpdateArrangementCanvas();
- }
- private void PeerCard_MouseLeftButtonDown(object s,MouseButtonEventArgs e){
-  if(!Model.CanMap)return;
-  draggingPeer=true;
-  dragStartMouse=e.GetPosition(LayoutCanvas);
-  dragStartCard=new Point(Canvas.GetLeft(PeerCard),Canvas.GetTop(PeerCard));
-  PeerCard.CaptureMouse();
-  UpdateArrangementCanvas();
- }
- private void PeerCard_MouseMove(object s,MouseEventArgs e){
-  if(!draggingPeer)return;
-  var pos=e.GetPosition(LayoutCanvas);
-  double left=dragStartCard.X+(pos.X-dragStartMouse.X);
-  double top=dragStartCard.Y+(pos.Y-dragStartMouse.Y);
-  Canvas.SetLeft(PeerCard,left);
-  Canvas.SetTop(PeerCard,top);
-  double w=LayoutCanvas.ActualWidth>0?LayoutCanvas.ActualWidth:680;
-  double h=LayoutCanvas.ActualHeight>0?LayoutCanvas.ActualHeight:270;
-  hoverLayout=NearestLayout(new Point(left+PeerCard.Width/2,top+PeerCard.Height/2),w,h);
-  UpdateArrangementCanvas();
- }
- private void PeerCard_MouseLeftButtonUp(object s,MouseButtonEventArgs e){
-  if(!draggingPeer)return;
-  draggingPeer=false;
-  PeerCard.ReleaseMouseCapture();
-  double w=LayoutCanvas.ActualWidth>0?LayoutCanvas.ActualWidth:680;
-  double h=LayoutCanvas.ActualHeight>0?LayoutCanvas.ActualHeight:270;
-  var center=new Point(Canvas.GetLeft(PeerCard)+PeerCard.Width/2,Canvas.GetTop(PeerCard)+PeerCard.Height/2);
-  string next=NearestLayout(center,w,h);
-  hoverLayout=null;
-  if(Model.Layout!=next){Model.Layout=next;Model.SaveAndApply();}
-  UpdateArrangementCanvas();
- }
+  private void PeerCard_MouseLeftButtonDown(object s,MouseButtonEventArgs e){
+   if(!Model.CanArrangeLayout)return;
+   draggingPeer=true;
+   dragStartMouse=e.GetPosition(LayoutCanvas);
+   dragStartCard=new Point(Canvas.GetLeft(PeerCard),Canvas.GetTop(PeerCard));
+   PeerCard.CaptureMouse();
+   UpdateArrangementCanvas();
+  }
+  private void PeerCard_MouseMove(object s,MouseEventArgs e){
+   if(!draggingPeer)return;
+   var pos=e.GetPosition(LayoutCanvas);
+   double left=dragStartCard.X+(pos.X-dragStartMouse.X);
+   double top=dragStartCard.Y+(pos.Y-dragStartMouse.Y);
+   Canvas.SetLeft(PeerCard,left);
+   Canvas.SetTop(PeerCard,top);
+   double w=LayoutCanvas.ActualWidth>0?LayoutCanvas.ActualWidth:680;
+   double h=LayoutCanvas.ActualHeight>0?LayoutCanvas.ActualHeight:270;
+   hoverLayout=NearestLayout(new Point(left+PeerCard.Width/2,top+PeerCard.Height/2),w,h);
+   UpdateArrangementCanvas();
+  }
+  private void PeerCard_MouseLeftButtonUp(object s,MouseButtonEventArgs e){
+   if(!draggingPeer)return;
+   draggingPeer=false;
+   PeerCard.ReleaseMouseCapture();
+   double w=LayoutCanvas.ActualWidth>0?LayoutCanvas.ActualWidth:680;
+   double h=LayoutCanvas.ActualHeight>0?LayoutCanvas.ActualHeight:270;
+   var center=new Point(Canvas.GetLeft(PeerCard)+PeerCard.Width/2,Canvas.GetTop(PeerCard)+PeerCard.Height/2);
+   string next=NearestLayout(center,w,h);
+   hoverLayout=null;
+   Model.ApplyLayoutFromUser(next);
+   UpdateArrangementCanvas();
+  }
 }

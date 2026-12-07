@@ -1,6 +1,6 @@
-# LinkDesk 0.4.7: both platforms
+# LinkDesk 0.4.8: both platforms
 
-Mac maintenance build 12 (`v0.4.7-pipefix12`) scopes an autorelease pool to each OpenSSL subprocess call in the discovery responder and identity helper. Long-running dispatch workers now release Foundation pipe resources after each invocation. Windows 0.4.7 and both protected cores are unchanged. This does not establish a fix for Windows display failures.
+LinkDesk 0.4.8 (Mac build 16) updates both macOS and Windows with hotspot auto-share and standby recovery improvements, signed bidirectional drag-to-arrange layout sync (adjustable while sharing), and independent macOS trackpad remote scroll invert/speed plus remote pointer sensitivity controls in the patched core (`source/core-patches/mac-display-safety.patch`). Previous Mac maintenance build 12 (`v0.4.7-pipefix12`) scoped an autorelease pool to each OpenSSL subprocess call in the discovery responder and identity helper so long-running dispatch workers release Foundation pipe resources after each invocation.
 
 The resource regression runs on one long-lived dispatch work item, without an outer pool that could hide the leak:
 

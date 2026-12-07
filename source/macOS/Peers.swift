@@ -10,6 +10,7 @@ struct PairedDevice: Codable, Identifiable {
     var alias = ""
     var paired = false
     var lastSeen: Double = 0
+    var peerLayout: String? = nil
     var input: LinkInputSettings?
     var id: String { fingerprint }
     var label: String { alias.isEmpty ? name : alias }
@@ -58,7 +59,7 @@ final class PeerStore {
     func save() throws {
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
         var persisted = database
-        persisted.devices = database.devices.filter(\.paired).map { item in var item = item; item.lastSeen = 0; return item }
+        persisted.devices = database.devices.filter(\.paired).map { item in var item = item; item.lastSeen = 0; item.peerLayout = nil; return item }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(persisted).write(to: profile.appendingPathComponent("devices.json"), options: .atomic)
     }
@@ -103,6 +104,9 @@ final class PeerStore {
             if device.alias == "旧配对 " + String(device.id.prefix(8)) { device.alias = "" }
             device.name = incoming.name; device.address = incoming.address; device.platform = incoming.platform
             device.role = incoming.role; device.lastSeen = incoming.lastSeen
+            if let incomingLayout = incoming.peerLayout, LinkConfiguration.validLayout(incomingLayout) {
+                device.peerLayout = incomingLayout
+            }
             database.devices[index] = device
             if changed && device.paired { try save() }
         } else if database.devices.filter({ !$0.paired }).count < 64 {

@@ -96,10 +96,14 @@ final class LinkModel: ObservableObject {
     @Published var invertHorizontal = false { didSet { scheduleInputApply() } }
     @Published var invertTrackpadVertical = false { didSet { scheduleInputApply() } }
     @Published var invertTrackpadHorizontal = false { didSet { scheduleInputApply() } }
+    @Published var trackpadVerticalSpeed = 1.0 { didSet { scheduleInputApply() } }
+    @Published var trackpadHorizontalSpeed = 1.0 { didSet { scheduleInputApply() } }
+    @Published var remotePointerSpeed = 1.0 { didSet { scheduleInputApply() } }
     @Published var verticalSpeed = 1.0 { didSet { scheduleInputApply() } }
     @Published var horizontalSpeed = 1.0 { didSet { scheduleInputApply() } }
     private var restoringInput = false
     private var inputApplyWork: DispatchWorkItem?
+    private var lastLocalLayoutEditAt = Date.distantPast
     @Published var running = false
     @Published var connected = false
     @Published var title = "准备连接"
@@ -290,6 +294,9 @@ final class LinkModel: ObservableObject {
         shiftMap = d.string(forKey: "shiftMap") ?? "shift"
         invertVertical = d.bool(forKey: "invertVertical"); invertHorizontal = d.bool(forKey: "invertHorizontal")
         invertTrackpadVertical = d.bool(forKey: "invertTrackpadVertical"); invertTrackpadHorizontal = d.bool(forKey: "invertTrackpadHorizontal")
+        trackpadVerticalSpeed = d.object(forKey: "trackpadVerticalSpeed") as? Double ?? 1
+        trackpadHorizontalSpeed = d.object(forKey: "trackpadHorizontalSpeed") as? Double ?? 1
+        remotePointerSpeed = d.object(forKey: "remotePointerSpeed") as? Double ?? 1
         verticalSpeed = d.object(forKey: "verticalSpeed") as? Double ?? 1
         horizontalSpeed = d.object(forKey: "horizontalSpeed") as? Double ?? 1
         allowDiscovery = d.object(forKey: "allowDiscovery") as? Bool ?? true
@@ -445,6 +452,8 @@ final class LinkModel: ObservableObject {
             commandMap = input.command; controlMap = input.control; optionMap = input.option; shiftMap = input.shift
             invertVertical = input.invertVertical; invertHorizontal = input.invertHorizontal
             invertTrackpadVertical = input.invertTrackpadVertical; invertTrackpadHorizontal = input.invertTrackpadHorizontal
+            trackpadVerticalSpeed = input.trackpadVerticalSpeed; trackpadHorizontalSpeed = input.trackpadHorizontalSpeed
+            remotePointerSpeed = input.remotePointerSpeed
             verticalSpeed = input.verticalSpeed; horizontalSpeed = input.horizontalSpeed
         }
     }
@@ -487,7 +496,21 @@ final class LinkModel: ObservableObject {
         if discoveryIdentity == signature && responder != nil && browser != nil { return }
         stopDiscovery(); discoveryIdentity = signature; let token = discoveryGeneration
         let service = DiscoveryResponder()
-        if service.start(name: localName, identity: settingsDir.appendingPathComponent("tls/deskflow.pem"), role: server ? "server" : "client") { responder = service }
+        let started = service.start(
+            name: localName,
+            identity: settingsDir.appendingPathComponent("tls/deskflow.pem"),
+            role: server ? "server" : "client",
+            layoutProvider: { [weak self] in
+                guard let self = self, self.server else { return nil }
+                return self.layout
+            },
+            onLayoutSync: { [weak self] fp, senderRole, serverLayout in
+                DispatchQueue.main.async {
+                    self?.handleRemoteLayoutSync(fingerprint: fp, senderRole: senderRole, serverLayout: serverLayout)
+                }
+            }
+        )
+        if started { responder = service }
         else { append("设备公告启动失败；将在网络恢复时重试或可手动添加。") }
         browser = DiscoveryClient(
             ownPin: pin,
@@ -531,6 +554,17 @@ final class LinkModel: ObservableObject {
                     if returned { append("所选设备重新在线：" + incoming.address) }
                     scheduleRecovery(addressChanged ? "所选设备地址已更新" : "已核对所选设备的身份", immediate: addressChanged)
                 }
+                if !server, incoming.role == "server",
+                   let peerLayout = incoming.peerLayout,
+                   LinkConfiguration.validLayout(peerLayout),
+                   Date().timeIntervalSince(lastLocalLayoutEditAt) > 3.0 {
+                    let localView = LinkConfiguration.oppositeLayout(peerLayout)
+                    if layout != localView {
+                        layout = localView
+                        save()
+                        append("已同步共享端相对位置：另一台电脑在本机\(layoutDisplayName(localView))")
+                    }
+                }
             }
         } catch { append("设备列表：" + error.localizedDescription) }
     }
@@ -550,13 +584,73 @@ final class LinkModel: ObservableObject {
         d.set(optionMap, forKey: "optionMap"); d.set(shiftMap, forKey: "shiftMap")
         d.set(invertVertical, forKey: "invertVertical"); d.set(invertHorizontal, forKey: "invertHorizontal")
         d.set(invertTrackpadVertical, forKey: "invertTrackpadVertical"); d.set(invertTrackpadHorizontal, forKey: "invertTrackpadHorizontal")
+        d.set(trackpadVerticalSpeed, forKey: "trackpadVerticalSpeed"); d.set(trackpadHorizontalSpeed, forKey: "trackpadHorizontalSpeed")
+        d.set(remotePointerSpeed, forKey: "remotePointerSpeed")
         d.set(verticalSpeed, forKey: "verticalSpeed"); d.set(horizontalSpeed, forKey: "horizontalSpeed")
         d.set(switchDelay, forKey: "switchDelay")
         do { try peers?.setInput(inputSettings) } catch { issue = error.localizedDescription }
         updateDiscovery()
     }
     var inputSettings: LinkInputSettings {
-        LinkInputSettings(command: commandMap, control: controlMap, option: optionMap, shift: shiftMap, invertVertical: invertVertical, invertHorizontal: invertHorizontal, invertTrackpadVertical: invertTrackpadVertical, invertTrackpadHorizontal: invertTrackpadHorizontal, verticalSpeed: verticalSpeed, horizontalSpeed: horizontalSpeed)
+        LinkInputSettings(command: commandMap, control: controlMap, option: optionMap, shift: shiftMap, invertVertical: invertVertical, invertHorizontal: invertHorizontal, invertTrackpadVertical: invertTrackpadVertical, invertTrackpadHorizontal: invertTrackpadHorizontal, trackpadVerticalSpeed: trackpadVerticalSpeed, trackpadHorizontalSpeed: trackpadHorizontalSpeed, remotePointerSpeed: remotePointerSpeed, verticalSpeed: verticalSpeed, horizontalSpeed: horizontalSpeed)
+    }
+    private func layoutDisplayName(_ value: String) -> String {
+        switch value {
+        case "up": return "上方"
+        case "down": return "下方"
+        case "left": return "左侧"
+        default: return "右侧"
+        }
+    }
+    private func layoutSyncTargets() -> [String] {
+        var targets: [String] = []
+        if let addr = selectedDevice?.address, !addr.isEmpty { targets.append(addr) }
+        if !host.isEmpty && !targets.contains(host) { targets.append(host) }
+        return targets
+    }
+    private func sendLayoutSync(serverLayout: String, senderRole: String) {
+        let targets = layoutSyncTargets()
+        guard !targets.isEmpty else { return }
+        let identity = settingsDir.appendingPathComponent("tls/deskflow.pem")
+        LayoutSyncCodec.send(layout: serverLayout, senderRole: senderRole, identity: identity, targets: targets)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, !self.closing else { return }
+            LayoutSyncCodec.send(layout: serverLayout, senderRole: senderRole, identity: identity, targets: self.layoutSyncTargets())
+        }
+    }
+    func applyLayoutFromUser(_ newLocalLayout: String) {
+        guard LinkConfiguration.validLayout(newLocalLayout) else { return }
+        lastLocalLayoutEditAt = Date()
+        if layout != newLocalLayout {
+            layout = newLocalLayout
+        }
+        if server {
+            saveAndApply()
+            sendLayoutSync(serverLayout: newLocalLayout, senderRole: "server")
+        } else {
+            save()
+            let desiredServerLayout = LinkConfiguration.oppositeLayout(newLocalLayout)
+            sendLayoutSync(serverLayout: desiredServerLayout, senderRole: "client")
+            append("已向共享端同步相对位置：另一台电脑在本机\(layoutDisplayName(newLocalLayout))")
+        }
+    }
+    private func handleRemoteLayoutSync(fingerprint: String, senderRole: String, serverLayout: String) {
+        guard !closing, fingerprint == selectedDevice?.fingerprint, LinkConfiguration.validLayout(serverLayout) else { return }
+        if server && senderRole == "client" {
+            if layout != serverLayout {
+                layout = serverLayout
+                append("收到已配对接收端的位置调整：另一台电脑在本机\(layoutDisplayName(serverLayout))")
+                saveAndApply()
+            }
+            sendLayoutSync(serverLayout: serverLayout, senderRole: "server")
+        } else if !server && senderRole == "server" {
+            let localView = LinkConfiguration.oppositeLayout(serverLayout)
+            if layout != localView {
+                layout = localView
+                save()
+                append("已实时同步共享端相对位置：另一台电脑在本机\(layoutDisplayName(localView))")
+            }
+        }
     }
     private func scheduleInputApply() {
         guard initialized, !restoringInput, !closing else { return }
@@ -958,12 +1052,21 @@ final class LinkModel: ObservableObject {
         case "pong": if args == probeNonce { finishProbe(true) }
         case "hello": coreReady = true; updateDiscovery(); title = server ? "等待所选设备" : "正在连接所选设备"; detail = "加密连接开启，网络恢复后会自动重连。"
         case "connectionState":
+            let wasConnected = connected
             connected = args == "Connected"; if connected && desired { connectionRecovered() }
+            if !wasConnected && connected {
+                browser?.refresh()
+                if server { sendLayoutSync(serverLayout: layout, senderRole: "server") }
+            }
             title = connected ? "两台电脑已连接" : (running ? (server ? "等待所选设备" : "正在重连") : "已停止")
             detail = connected ? "可以把指针移到另一台电脑，键盘会跟随。" : "保持两台电脑联网，连接会自动恢复。"
         case "connectedClients":
             guard server else { return }
+            let wasConnected = connected
             connected = !args.isEmpty; if connected && desired { connectionRecovered() }; title = connected ? "两台电脑已连接" : "等待所选设备"
+            if !wasConnected && connected {
+                sendLayoutSync(serverLayout: layout, senderRole: "server")
+            }
             detail = connected ? "已连接：\(args) · 加密传输" : "另一台电脑恢复联网后会自动连接。"
         case "peerFingerprint":
             guard let pin = PeerStore.pin(args), !handledFingerprints.contains(pin) else { return }
@@ -1372,11 +1475,21 @@ struct RootView: View {
             }.disabled(!model.server)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
         VStack(alignment: .leading, spacing: 18) {
-            Text("共享给另一台电脑时的触控板滚动").font(.headline)
-            Text(model.server ? "当 Mac 同时使用外接鼠标（如 Mos）和内置触控板时，可单独反转 Mac 触控板发往 Windows 的滚动方向，不影响外接鼠标滚轮与 Mac 本机。" : "此项由共享键鼠端的 Mac 设置。").font(.callout).foregroundStyle(.secondary)
+            Text("共享给另一台电脑时的触控板与灵敏度").font(.headline)
+            Text(model.server ? "当 Mac 同时使用外接鼠标（如 Mos）和内置触控板时，可单独调节 Mac 触控板发往 Windows 的滚动方向与灵敏度，也可微调远程指针速度，均不影响外接鼠标滚轮与 Mac 本机。" : "此项由共享键鼠端的 Mac 设置。").font(.callout).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 18) {
                 settingRow("反转远程触控板纵向滚动", "Mac 触控板上下滑动在对方电脑反向时开启（不影响外接鼠标）。", $model.invertTrackpadVertical)
                 settingRow("反转远程触控板横向滚动", "Mac 触控板左右滑动在对方电脑反向时开启。", $model.invertTrackpadHorizontal)
+                scrollSpeed("触控板纵向滚动灵敏度", $model.trackpadVerticalSpeed)
+                scrollSpeed("触控板横向滚动灵敏度", $model.trackpadHorizontalSpeed)
+                pointerSpeed("远程指针移动灵敏度", $model.remotePointerSpeed)
+                Button("恢复触控板与灵敏度默认值") {
+                    model.invertTrackpadVertical = false
+                    model.invertTrackpadHorizontal = false
+                    model.trackpadVerticalSpeed = 1.0
+                    model.trackpadHorizontalSpeed = 1.0
+                    model.remotePointerSpeed = 1.0
+                }.buttonStyle(.bordered)
             }.disabled(!model.server)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
         VStack(alignment: .leading, spacing: 18) {
@@ -1403,7 +1516,10 @@ struct RootView: View {
         }
     }
     func scrollSpeed(_ title: String, _ value: Binding<Double>) -> some View {
-        HStack(spacing: 16) { Text(title).frame(width: 140, alignment: .leading); Slider(value: value, in: 0.1...3, step: 0.1).accessibilityLabel(title); Text(String(format: "%.1f×", value.wrappedValue)).monospacedDigit().frame(width: 50) }
+        HStack(spacing: 16) { Text(title).frame(width: 155, alignment: .leading); Slider(value: value, in: 0.1...3, step: 0.1).accessibilityLabel(title); Text(String(format: "%.1f×", value.wrappedValue)).monospacedDigit().frame(width: 50) }
+    }
+    func pointerSpeed(_ title: String, _ value: Binding<Double>) -> some View {
+        HStack(spacing: 16) { Text(title).frame(width: 155, alignment: .leading); Slider(value: value, in: 0.3...3, step: 0.1).accessibilityLabel(title); Text(String(format: "%.1f×", value.wrappedValue)).monospacedDigit().frame(width: 50) }
     }
     var logView: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1424,6 +1540,10 @@ struct ScreenArrangementCanvas: View {
     @StateObject private var dragState = CanvasDragState()
 
     private let cardSize = CGSize(width: 176, height: 78)
+
+    private var canArrange: Bool {
+        model.selectedDevice != nil
+    }
 
     private var activeLayout: String {
         ["up", "down", "left", "right"].contains(model.layout) ? model.layout : "right"
@@ -1482,7 +1602,7 @@ struct ScreenArrangementCanvas: View {
                         if dir != activeLayout || dragState.dragging {
                             RoundedRectangle(cornerRadius: 14)
                                 .strokeBorder(
-                                    isHighlighted ? accent : Color.gray.opacity(model.server ? 0.30 : 0.14),
+                                    isHighlighted ? accent : Color.gray.opacity(canArrange ? 0.32 : 0.14),
                                     style: StrokeStyle(lineWidth: isHighlighted ? 2 : 1.2, dash: isHighlighted ? [] : [5, 4])
                                 )
                                 .background(
@@ -1490,18 +1610,18 @@ struct ScreenArrangementCanvas: View {
                                         .fill(isHighlighted ? accent.opacity(0.10) : Color.white.opacity(0.35))
                                 )
                                 .overlay {
-                                    Text(model.server ? "放到\(slotTitle(dir))" : slotTitle(dir))
+                                    Text(canArrange ? "放到\(slotTitle(dir))" : slotTitle(dir))
                                         .font(.caption2.weight(isHighlighted ? .semibold : .regular))
                                         .foregroundStyle(isHighlighted ? accent : .secondary)
                                 }
                                 .frame(width: cardSize.width, height: cardSize.height)
+                                .contentShape(RoundedRectangle(cornerRadius: 14))
                                 .position(slotPos)
                                 .onTapGesture {
-                                    guard model.server, model.layout != dir else { return }
+                                    guard canArrange, model.layout != dir else { return }
                                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                        model.layout = dir
+                                        model.applyLayoutFromUser(dir)
                                     }
-                                    model.saveAndApply()
                                 }
                         }
                     }
@@ -1557,7 +1677,7 @@ struct ScreenArrangementCanvas: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        if model.server {
+                        if canArrange {
                             Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
@@ -1565,6 +1685,7 @@ struct ScreenArrangementCanvas: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(width: cardSize.width, height: cardSize.height)
+                    .contentShape(RoundedRectangle(cornerRadius: 14))
                     .background(
                         RoundedRectangle(cornerRadius: 14)
                             .fill(.white)
@@ -1576,38 +1697,38 @@ struct ScreenArrangementCanvas: View {
                     )
                     .scaleEffect(dragState.dragging ? 1.03 : 1.0)
                     .position(peerPos)
-                    .gesture(
-                        DragGesture(minimumDistance: 3)
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named("arrangementCanvas"))
                             .onChanged { value in
-                                guard model.server else { return }
+                                guard canArrange else { return }
                                 dragState.dragging = true
                                 dragState.dragOffset = value.translation
                                 let currentPoint = CGPoint(x: peerBase.x + value.translation.width, y: peerBase.y + value.translation.height)
                                 dragState.hoverLayout = nearestLayout(for: currentPoint, in: size)
                             }
                             .onEnded { value in
-                                guard model.server else { return }
+                                guard canArrange else { return }
                                 let finalPoint = CGPoint(x: peerBase.x + value.translation.width, y: peerBase.y + value.translation.height)
                                 let nextLayout = nearestLayout(for: finalPoint, in: size)
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                                     dragState.dragging = false
                                     dragState.dragOffset = .zero
                                     dragState.hoverLayout = nil
-                                    if model.layout != nextLayout {
-                                        model.layout = nextLayout
-                                    }
                                 }
-                                model.saveAndApply()
+                                model.applyLayoutFromUser(nextLayout)
                             }
                     )
                 }
+                .coordinateSpace(name: "arrangementCanvas")
             }
             .frame(height: 278)
 
             HStack {
-                Text(model.server
-                     ? "按住另一台电脑拖动到本机的上、下、左、右即可切换跨屏方向（或直接点击虚线框），修改后自动应用。"
-                     : "当前为接收端：另一台电脑在本机\(slotTitle(activeLayout))（由共享键鼠的电脑设置）。")
+                Text(!canArrange
+                     ? "请先到“配对设备”选择另一台电脑，即可拖动调整相对位置。"
+                     : (model.server
+                        ? "按住另一台电脑拖动到本机的上、下、左、右即可调整相对位置（开启共享中也可直接拖动），两端自动同步并应用。"
+                        : "按住另一台电脑拖动即可同步调整相对位置（开启共享中也可直接拖动，需共享端在线以实时生效）。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()

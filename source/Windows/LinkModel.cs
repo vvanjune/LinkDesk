@@ -158,6 +158,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  public string ManualFingerprint {get;set;}="";
  public string ManualPlatform {get;set;}="unknown";
  private DateTime lastDiscoverySeen=DateTime.MinValue;
+ private DateTime lastLocalLayoutEditAt=DateTime.MinValue;
  private long generation;
  private readonly HashSet<string> seen = new();
  public ObservableCollection<string> Logs {get;} = new();
@@ -207,6 +208,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
  private bool restoringInput;
  private CancellationTokenSource? inputApplyCts;
  public bool CanManualHost=>CanEdit&&!Server;
+ public bool CanArrangeLayout=>SelectedDevice is not null;
  public string LocalFingerprint {get;private set;}="正在准备本机身份…";
  private string discoveryStatus="正在查找局域网设备";
  public string DiscoveryStatus {get=>discoveryStatus;private set{if(discoveryStatus==value)return;discoveryStatus=value;Log("发现状态："+value);Changed();}}
@@ -306,7 +308,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(restoreInput){restoringInput=true;try{var input=peer.Input??new PeerInput{Command=peer.Platform=="macOS"?"ctrl":"super",Control=peer.Platform=="macOS"?"super":"ctrl"};MapSuper=input.Command;MapControl=input.Control;MapOption=input.Option;MapShift=input.Shift;InvertVertical=input.InvertVertical;InvertHorizontal=input.InvertHorizontal;VerticalSpeed=input.VerticalSpeed;HorizontalSpeed=input.HorizontalSpeed;}finally{restoringInput=false;}}
   Changed(nameof(Address));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));
  }
- private void RefreshDevices(){Devices=new ObservableCollection<PairedDevice>(peers?.Devices??Array.Empty<PairedDevice>());Changed(nameof(Devices));Changed(nameof(SelectedDevice));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));Changed(nameof(CanTemporaryOverride));}
+ private void RefreshDevices(){Devices=new ObservableCollection<PairedDevice>(peers?.Devices??Array.Empty<PairedDevice>());Changed(nameof(Devices));Changed(nameof(SelectedDevice));Changed(nameof(CurrentPeerLabel));Changed(nameof(CurrentPeerSummary));Changed(nameof(CanTemporaryOverride));Changed(nameof(CanArrangeLayout));}
  public void SelectDevice(string id) {
   if(Running){MessageBox.Show("请先停止共享，再切换设备。","LinkDesk");return;}
   var peer=peers?.Devices.FirstOrDefault(d=>d.Id==id);if(peer is null)return;
@@ -341,7 +343,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   var revision=++discoveryGeneration;discovery?.Dispose();discovery=null;announcement?.Dispose();announcement=null;
   if(disposed||!AutoDiscover){DiscoveryStatus="发现已关闭，可手动添加设备。";return;}
   var pin=PeerStore.Pin(LocalFingerprint);if(pin is null||!Name(LocalName)){DiscoveryStatus="请先准备本机身份和名称。";return;}
-  try{announcement=new DiscoveryResponder(LocalName,Server?"server":"client",Path.Combine(tlsFolder,"deskflow.pem"));}catch(Exception e){Log("设备公告："+e.Message);}
+  try{announcement=new DiscoveryResponder(LocalName,Server?"server":"client",Path.Combine(tlsFolder,"deskflow.pem"),24801,()=>Server?Layout:null,(fp,senderRole,serverLayout)=>Application.Current.Dispatcher.BeginInvoke(()=>HandleRemoteLayoutSync(fp,senderRole,serverLayout)));}catch(Exception e){Log("设备公告："+e.Message);}
   discovery=new DiscoveryClient(pin,()=>Host,
    incoming=>Application.Current.Dispatcher.BeginInvoke(()=>{
     if(disposed||revision!=discoveryGeneration||peers is null)return;
@@ -360,6 +362,10 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
     if(addressChanged)Log($"所选设备地址更新：{oldAddress} → {incoming.Address}（{incoming.Name}）");
     if(returned)Log("所选设备重新在线："+incoming.Address);
     if(oldName!=incoming.Name||addressChanged||returned)RequestRecovery(addressChanged?"所选设备地址已更新":"已核对所选设备的身份",addressChanged);
+    if(!Server&&incoming.Role=="server"&&LayoutSyncCodec.ValidLayout(incoming.PeerLayout)&&(DateTime.UtcNow-lastLocalLayoutEditAt).TotalSeconds>3){
+     var localView=OppositeLayout(incoming.PeerLayout);
+     if(Layout!=localView){Layout=localView;Save();Log($"已同步共享端相对位置：另一台电脑在本机{LayoutDisplayName(localView)}");}
+    }
    }
   }catch(Exception e){Log("设备列表："+e.Message);}
  }
@@ -612,13 +618,58 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    }
   }catch(OperationCanceledException){}
  }
+ public static string OppositeLayout(string? value)=>value switch{"up"=>"down","down"=>"up","left"=>"right","right"=>"left",_=>"left"};
+ private static string LayoutDisplayName(string value)=>value switch{"up"=>"上方","down"=>"下方","left"=>"左侧",_=>"右侧"};
+ private string[] LayoutSyncTargets()=>new[]{SelectedDevice?.Address??"",Host}.Where(s=>!string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).ToArray();
+ private void SendLayoutSync(string serverLayout,string senderRole){
+  var targets=LayoutSyncTargets();
+  if(targets.Length==0)return;
+  var pem=Path.Combine(tlsFolder,"deskflow.pem");
+  _=Task.Run(async ()=>{
+   await LayoutSyncCodec.Send(serverLayout,senderRole,pem,targets);
+   await Task.Delay(150);
+   if(!disposed)await LayoutSyncCodec.Send(serverLayout,senderRole,pem,LayoutSyncTargets());
+  });
+ }
+ public void ApplyLayoutFromUser(string newLocalLayout){
+  if(!LayoutSyncCodec.ValidLayout(newLocalLayout))return;
+  lastLocalLayoutEditAt=DateTime.UtcNow;
+  if(Layout!=newLocalLayout)Layout=newLocalLayout;
+  if(Server){
+   SaveAndApply();
+   SendLayoutSync(newLocalLayout,"server");
+  }else{
+   Save();
+   var desiredServer=OppositeLayout(newLocalLayout);
+   SendLayoutSync(desiredServer,"client");
+   Log($"已向共享端同步相对位置：另一台电脑在本机{LayoutDisplayName(newLocalLayout)}");
+  }
+ }
+ private void HandleRemoteLayoutSync(string fingerprint,string senderRole,string serverLayout){
+  if(disposed||fingerprint!=SelectedDevice?.Fingerprint||!LayoutSyncCodec.ValidLayout(serverLayout))return;
+  if(Server&&senderRole=="client"){
+   if(Layout!=serverLayout){
+    Layout=serverLayout;
+    Log($"收到已配对接收端的位置调整：另一台电脑在本机{LayoutDisplayName(serverLayout)}");
+    SaveAndApply();
+   }
+   SendLayoutSync(serverLayout,"server");
+  }else if(!Server&&senderRole=="server"){
+   var localView=OppositeLayout(serverLayout);
+   if(Layout!=localView){
+    Layout=localView;
+    Save();
+    Log($"已实时同步共享端相对位置：另一台电脑在本机{LayoutDisplayName(localView)}");
+   }
+  }
+ }
  internal void Handle(string message) {
   if(disposed||!desired)return;
   var parts=message.Split('=',2);var args=parts.Length>1?parts[1]:"";
   switch(parts[0]){
    case "pong":if(args==probeNonce)probe?.TrySetResult(true);break;
-   case "connectionState":Connected=args=="Connected";if(Connected&&desired)ConnectionRecovered();Status=Connected?"两台电脑已连接":Server?"等待所选设备":"正在重连所选设备";Detail=Connected?"键盘和鼠标可以在两台电脑间使用。":"网络恢复后会自动重连。";break;
-   case "connectedClients":if(!Server)break;Connected=args.Length>0;if(Connected&&desired)ConnectionRecovered();Status=Connected?"两台电脑已连接":"等待另一台电脑";Detail=Connected?"已连接："+args:"等待安全连接。";break;
+   case "connectionState":bool wasConnected=Connected;Connected=args=="Connected";if(Connected&&desired)ConnectionRecovered();if(!wasConnected&&Connected){discovery?.Refresh();if(Server)SendLayoutSync(Layout,"server");}Status=Connected?"两台电脑已连接":Server?"等待所选设备":"正在重连所选设备";Detail=Connected?"键盘和鼠标可以在两台电脑间使用。":"网络恢复后会自动重连。";break;
+   case "connectedClients":if(!Server)break;bool wasServerConnected=Connected;Connected=args.Length>0;if(Connected&&desired)ConnectionRecovered();if(!wasServerConnected&&Connected)SendLayoutSync(Layout,"server");Status=Connected?"两台电脑已连接":"等待另一台电脑";Detail=Connected?"已连接："+args:"等待安全连接。";break;
    case "connectionRefused":Connected=false;refusalDetail=RefusalMessages.Describe(args);Status="连接被拒绝";Detail=refusalDetail;break;
    case "peerFingerprint":
     var observed=PeerStore.Pin(args);if(observed is null||!seen.Add(observed))break;

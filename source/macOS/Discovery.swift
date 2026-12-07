@@ -23,6 +23,7 @@ struct DiscoveryOffer: Codable {
     var port = 24800
     var platform = "macOS"
     var role = "server"
+    var layout: String? = nil
     let certificate: String
     let signature: String
     static func signedMessage(nonce: String, name: String, address: String, platform: String = "macOS", role: String = "server", version: Int = 1) -> Data {
@@ -46,7 +47,89 @@ enum DiscoveryVerifier {
         let algorithm: SecKeyAlgorithm = SecKeyIsAlgorithmSupported(key, .verify, .rsaSignatureMessagePKCS1v15SHA256) ? .rsaSignatureMessagePKCS1v15SHA256 : .ecdsaSignatureMessageX962SHA256
         guard SecKeyVerifySignature(key, algorithm, message as CFData, signature as CFData, nil) else { return nil }
         let pin = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
-        return PairedDevice(fingerprint: pin, name: offer.name, address: offer.address, platform: offer.platform, role: offer.role, lastSeen: Date().timeIntervalSince1970)
+        let peerLayout = offer.layout.flatMap { LinkConfiguration.validLayout($0) ? $0 : nil }
+        return PairedDevice(fingerprint: pin, name: offer.name, address: offer.address, platform: offer.platform, role: offer.role, lastSeen: Date().timeIntervalSince1970, peerLayout: peerLayout)
+    }
+}
+
+struct LayoutSyncPacket: Codable {
+    var magic = "linkdesk-layout"
+    var version = 1
+    let nonce: String
+    let timestamp: Int64
+    let senderRole: String
+    let layout: String
+    let certificate: String
+    let signature: String
+
+    static func signedMessage(nonce: String, timestamp: Int64, senderRole: String, layout: String) -> Data {
+        Data("LinkDeskLayout/1\n\(nonce)\n\(timestamp)\n\(senderRole)\n\(layout)\n".utf8)
+    }
+}
+
+enum LayoutSyncCodec {
+    static func authenticate(_ packet: LayoutSyncPacket, now: Int64 = Int64(Date().timeIntervalSince1970)) -> (fingerprint: String, senderRole: String, layout: String, nonce: String)? {
+        guard packet.magic == "linkdesk-layout",
+              packet.version == 1,
+              packet.nonce.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              abs(now - packet.timestamp) <= 120,
+              ["server", "client"].contains(packet.senderRole),
+              LinkConfiguration.validLayout(packet.layout),
+              packet.certificate.count <= 6000,
+              packet.signature.count <= 1500,
+              let raw = Data(base64Encoded: packet.certificate), raw.count <= 4096,
+              let signature = Data(base64Encoded: packet.signature),
+              let cert = SecCertificateCreateWithData(nil, raw as CFData),
+              let key = SecCertificateCopyKey(cert) else {
+            return nil
+        }
+        let message = LayoutSyncPacket.signedMessage(nonce: packet.nonce, timestamp: packet.timestamp, senderRole: packet.senderRole, layout: packet.layout)
+        let algorithm: SecKeyAlgorithm = SecKeyIsAlgorithmSupported(key, .verify, .rsaSignatureMessagePKCS1v15SHA256) ? .rsaSignatureMessagePKCS1v15SHA256 : .ecdsaSignatureMessageX962SHA256
+        guard SecKeyVerifySignature(key, algorithm, message as CFData, signature as CFData, nil) else { return nil }
+        let fp = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+        return (fp, packet.senderRole, packet.layout, packet.nonce)
+    }
+
+    static func send(layout: String, senderRole: String, identity: URL, targets: [String], port: UInt16 = 24801) {
+        guard LinkConfiguration.validLayout(layout), ["server", "client"].contains(senderRole) else { return }
+        let uniqueTargets = Array(Set(targets.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+        guard !uniqueTargets.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let loaded = PemCredentialLoader.loadSigningKey(from: identity)
+            let certData: Data
+            if let loaded = loaded, loaded.certDER.count <= 4096 {
+                certData = loaded.certDER
+            } else {
+                return
+            }
+            let nonce = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+            let timestamp = Int64(Date().timeIntervalSince1970)
+            let message = LayoutSyncPacket.signedMessage(nonce: nonce, timestamp: timestamp, senderRole: senderRole, layout: layout)
+            guard let sig = SecKeyCreateSignature(loaded!.privateKey, loaded!.algorithm, message as CFData, nil) as Data?,
+                  sig.count <= 1024 else { return }
+            let packet = LayoutSyncPacket(
+                nonce: nonce,
+                timestamp: timestamp,
+                senderRole: senderRole,
+                layout: layout,
+                certificate: certData.base64EncodedString(),
+                signature: sig.base64EncodedString()
+            )
+            guard let payload = try? JSONEncoder().encode(packet), payload.count <= 8192 else { return }
+            let fd = socket(AF_INET, SOCK_DGRAM, 0)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            for target in uniqueTargets {
+                guard var dest = DiscoveryNetwork.endpoint(target, port: port) else { continue }
+                _ = payload.withUnsafeBytes { bytes in
+                    withUnsafePointer(to: &dest) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.sendto(fd, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 enum DiscoveryNetwork {
@@ -243,7 +326,14 @@ final class DiscoveryResponder {
         }
     }
 
-    func start(name: String, identity: URL, role: String = "server", port: UInt16 = 24801) -> Bool {
+    func start(
+        name: String,
+        identity: URL,
+        role: String = "server",
+        port: UInt16 = 24801,
+        layoutProvider: @escaping () -> String? = { nil },
+        onLayoutSync: @escaping (String, String, String) -> Void = { _, _, _ in }
+    ) -> Bool {
         stop()
         guard LinkConfiguration.validName(name), ["server", "client"].contains(role) else { return false }
 
@@ -277,6 +367,7 @@ final class DiscoveryResponder {
         let closed = DispatchSemaphore(value: 0)
         var lastReply = Date.distantPast
         var recent: [String: Date] = [:]
+        var seenLayoutNonces: Set<String> = []
 
         lock.lock()
         descriptor = fd
@@ -299,8 +390,18 @@ final class DiscoveryResponder {
                 }
                 if count <= 0 { break }
                 guard count < bytes.count,
-                      let sourceIP = DiscoveryNetwork.text(sender),
-                      let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: Data(bytes.prefix(count))),
+                      let sourceIP = DiscoveryNetwork.text(sender) else { continue }
+                let rawPacket = Data(bytes.prefix(count))
+                if let layoutPacket = try? JSONDecoder().decode(LayoutSyncPacket.self, from: rawPacket),
+                   layoutPacket.magic == "linkdesk-layout" {
+                    if let parsed = LayoutSyncCodec.authenticate(layoutPacket),
+                       seenLayoutNonces.insert(parsed.nonce).inserted {
+                        if seenLayoutNonces.count > 512 { seenLayoutNonces.removeAll() }
+                        onLayoutSync(parsed.fingerprint, parsed.senderRole, parsed.layout)
+                    }
+                    continue
+                }
+                guard let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: rawPacket),
                       query.valid,
                       query.version == 2 || (query.name == name && role == "server"),
                       let address = DiscoveryNetwork.route(to: sender) else { continue }
@@ -327,6 +428,7 @@ final class DiscoveryResponder {
                     name: name,
                     address: address,
                     role: role,
+                    layout: role == "server" ? layoutProvider() : nil,
                     certificate: certData.base64EncodedString(),
                     signature: signature.base64EncodedString()
                 )

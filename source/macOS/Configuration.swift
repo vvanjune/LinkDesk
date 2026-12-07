@@ -9,6 +9,9 @@ struct LinkInputSettings: Codable {
     var invertHorizontal = false
     var invertTrackpadVertical = false
     var invertTrackpadHorizontal = false
+    var trackpadVerticalSpeed = 1.0
+    var trackpadHorizontalSpeed = 1.0
+    var remotePointerSpeed = 1.0
     var verticalSpeed = 1.0
     var horizontalSpeed = 1.0
     static let modifiers = ["ctrl", "super", "alt", "shift", "meta", "altgr", "none"]
@@ -23,6 +26,9 @@ struct LinkInputSettings: Codable {
         invertHorizontal: Bool = false,
         invertTrackpadVertical: Bool = false,
         invertTrackpadHorizontal: Bool = false,
+        trackpadVerticalSpeed: Double = 1.0,
+        trackpadHorizontalSpeed: Double = 1.0,
+        remotePointerSpeed: Double = 1.0,
         verticalSpeed: Double = 1.0,
         horizontalSpeed: Double = 1.0
     ) {
@@ -34,6 +40,9 @@ struct LinkInputSettings: Codable {
         self.invertHorizontal = invertHorizontal
         self.invertTrackpadVertical = invertTrackpadVertical
         self.invertTrackpadHorizontal = invertTrackpadHorizontal
+        self.trackpadVerticalSpeed = trackpadVerticalSpeed
+        self.trackpadHorizontalSpeed = trackpadHorizontalSpeed
+        self.remotePointerSpeed = remotePointerSpeed
         self.verticalSpeed = verticalSpeed
         self.horizontalSpeed = horizontalSpeed
     }
@@ -48,13 +57,19 @@ struct LinkInputSettings: Codable {
         invertHorizontal = try c.decodeIfPresent(Bool.self, forKey: .invertHorizontal) ?? false
         invertTrackpadVertical = try c.decodeIfPresent(Bool.self, forKey: .invertTrackpadVertical) ?? false
         invertTrackpadHorizontal = try c.decodeIfPresent(Bool.self, forKey: .invertTrackpadHorizontal) ?? false
+        trackpadVerticalSpeed = try c.decodeIfPresent(Double.self, forKey: .trackpadVerticalSpeed) ?? 1.0
+        trackpadHorizontalSpeed = try c.decodeIfPresent(Double.self, forKey: .trackpadHorizontalSpeed) ?? 1.0
+        remotePointerSpeed = try c.decodeIfPresent(Double.self, forKey: .remotePointerSpeed) ?? 1.0
         verticalSpeed = try c.decodeIfPresent(Double.self, forKey: .verticalSpeed) ?? 1.0
         horizontalSpeed = try c.decodeIfPresent(Double.self, forKey: .horizontalSpeed) ?? 1.0
     }
     var valid: Bool {
         [command, control, option, shift].allSatisfy { Self.modifiers.contains($0) } &&
         verticalSpeed.isFinite && horizontalSpeed.isFinite &&
-        (0.1...10).contains(verticalSpeed) && (0.1...10).contains(horizontalSpeed)
+        trackpadVerticalSpeed.isFinite && trackpadHorizontalSpeed.isFinite && remotePointerSpeed.isFinite &&
+        (0.1...10).contains(verticalSpeed) && (0.1...10).contains(horizontalSpeed) &&
+        (0.1...10).contains(trackpadVerticalSpeed) && (0.1...10).contains(trackpadHorizontalSpeed) &&
+        (0.1...10).contains(remotePointerSpeed)
     }
     var mapping: String {
         "modifierSuper=\(command)\nmodifierMeta=\(command)\nmodifierCtrl=\(control)\nmodifierAlt=\(option)\nmodifierShift=\(shift)"
@@ -68,6 +83,18 @@ enum LinkConfiguration {
     static func validHost(_ value: String) -> Bool {
         // IPv4, DNS and bracketed IPv6 only; never permit INI sections or line injection.
         !value.isEmpty && value.count <= 255 && value.range(of: "^[A-Za-z0-9_.:\\[\\]-]+$", options: .regularExpression) != nil
+    }
+    static func validLayout(_ value: String) -> Bool {
+        ["up", "down", "left", "right"].contains(value)
+    }
+    static func oppositeLayout(_ value: String) -> String {
+        switch value {
+        case "up": return "down"
+        case "down": return "up"
+        case "left": return "right"
+        case "right": return "left"
+        default: return "left"
+        }
     }
     static func settings(local: String, peer: String, server: Bool, host: String, layout: String, configPath: String, input: LinkInputSettings = LinkInputSettings(), wakeDisplay: Bool = false, switchDelay: Int = 0, logPath: String? = nil) throws -> String {
         guard validName(local), validName(peer), local != peer else { throw NSError(domain: "LinkDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "电脑名称只能包含英文字母、数字、点、短横线和下划线，而且两台不能重名。"] ) }
@@ -86,6 +113,9 @@ enum LinkConfiguration {
         macWakeDisplayOnRemoteInput=\(wakeDisplay)
         macInvertTrackpadYScroll=\(server && input.invertTrackpadVertical)
         macInvertTrackpadXScroll=\(server && input.invertTrackpadHorizontal)
+        macTrackpadYScrollScale=\(server ? input.trackpadVerticalSpeed : 1.0)
+        macTrackpadXScrollScale=\(server ? input.trackpadHorizontalSpeed : 1.0)
+        macRemotePointerScale=\(server ? input.remotePointerSpeed : 1.0)
         [computer_\(local)]
         name=\(local)
         [computer_\(peer)]

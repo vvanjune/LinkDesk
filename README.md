@@ -1,10 +1,10 @@
 # LinkDesk
 
-一套键鼠，连接 Mac 与 Windows。当前双端 **0.4.7 独立版**（Mac 维护构建 12），Mac 使用 SwiftUI，Windows 使用 WPF。两端内置 Deskflow 1.27.0 连接核心与必要运行库，无需另装 Deskflow；Windows 无需另装 .NET。
+一套键鼠，连接 Mac 与 Windows。当前双端 **0.4.8 独立版**（Mac 构建 16），Mac 使用 SwiftUI，Windows 使用 WPF。两端内置 Deskflow 1.27.0 连接核心与必要运行库，无需另装 Deskflow；Windows 无需另装 .NET。
 
 ## 下载与连接
 
-Mac 维护修复包、原版 Windows 0.4.7 完整包及对应源码见 [统一发布页](https://github.com/vvanjune/LinkDesk/releases/tag/v0.4.7-pipefix12)。本次只修复 Mac 的后台管道资源泄漏；Windows 安装包与 v0.4.7 完全相同，已使用该版本的 Windows 用户无需重装。两端基础版本均为 0.4.7，Mac 构建号为 12。未改动的上游源码资料见 [v0.4.0 发布页](https://github.com/vvanjune/LinkDesk/releases/tag/v0.4.0)。
+Mac 与 Windows 0.4.8 独立完整包及对应源码见 [统一发布页](https://github.com/vvanjune/LinkDesk/releases/tag/v0.4.8)。本次同步更新 Mac 与 Windows 双端，包含热点自动共享、待机恢复、双端拖拽布局双向同步以及 Mac 触控板与指针灵敏度控制。未改动的上游源码资料见 [v0.4.0 发布页](https://github.com/vvanjune/LinkDesk/releases/tag/v0.4.0)。
 
 这是测试发布，Mac 使用本地签名、尚未公证，Windows 尚未进行发布签名。支持 Apple Silicon Mac 与 Windows x64。
 
@@ -13,6 +13,12 @@ Mac 维护修复包、原版 Windows 0.4.7 完整包及对应源码见 [统一�
 3. 两端在“配对设备”明确选择对方，核对完整指纹并确认，然后启动共享。
 
 详见 [使用说明](使用说明.md)。Mac → Windows、Windows → Mac、Mac → Mac、Windows → Windows 均有共享与接收实现。可使用路由器、热点、有线局域网，不限定 Windows 开热点。四种组合的配置测试通过；各组合硬件验证情况见 [验证记录](验证记录.md)。
+
+## 0.4.8 更新
+
+- 热点自动共享与待机恢复优化（支持按网段宽松匹配指定热点，改善休眠待机与恢复稳定性）。
+- 屏幕相对位置合并为可视化拖拽画布，基于配对证书签名实现双端布局双向同步，且开启共享期间双端均可实时调整。
+- Mac 核心与界面新增独立的触控板远程垂直/水平滚动方向反向、触控板滚动速度及远程指针灵敏度设置（不影响 Mac 外接鼠标/Mos 滚轮与本机手感）。
 
 ## 0.4.7 Mac 维护构建 12
 

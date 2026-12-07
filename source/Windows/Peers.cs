@@ -27,6 +27,7 @@ public sealed class PairedDevice {
  public bool Paired {get;set;}
  public double LastSeen {get;set;}
  public PeerInput? Input {get;set;}
+ [JsonIgnore] public string? PeerLayout {get;set;}
  [JsonIgnore] public string Id=>Fingerprint;
  [JsonIgnore] public string Label=>string.IsNullOrEmpty(Alias)?Name:Alias;
  [JsonIgnore] public string ShortID=>Fingerprint[..Math.Min(12,Fingerprint.Length)].ToUpperInvariant();
@@ -98,6 +99,7 @@ public sealed class PeerStore {
    bool changed=device.Name!=incoming.Name||device.Address!=incoming.Address||device.Platform!=incoming.Platform||device.Role!=incoming.Role;
    if(device.Alias=="旧配对 "+device.Id[..8])device.Alias="";
    device.Name=incoming.Name;device.Address=incoming.Address;device.Platform=incoming.Platform;device.Role=incoming.Role;device.LastSeen=incoming.LastSeen;
+   if(incoming.PeerLayout is "up" or "down" or "left" or "right")device.PeerLayout=incoming.PeerLayout;
    if(changed&&device.Paired)Save();
   }else if(database.Devices.Count(d=>!d.Paired)<64) {
    incoming.Paired=false;incoming.Input=null;incoming.Alias="";database.Devices.Add(incoming);

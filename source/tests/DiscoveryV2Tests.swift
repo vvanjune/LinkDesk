@@ -22,6 +22,19 @@ import CryptoKit
   check(DiscoveryVerifier.authenticate(offer,nonce:nonce,source:"127.0.0.2")==nil,"forwarded address accepted")
   offer=DiscoveryOffer(nonce:nonce,name:name,address:address,certificate:cert.base64EncodedString(),signature:Data(repeating:0,count:256).base64EncodedString())
   check(DiscoveryVerifier.authenticate(offer,nonce:nonce,source:address)==nil,"forged signature accepted")
+  // Verify DiscoveryOffer carries optional layout and LayoutSyncCodec validates signed layout packets
+  var layoutOffer=try signed("macOS","server")
+  layoutOffer.layout="up"
+  check(DiscoveryVerifier.authenticate(layoutOffer,nonce:nonce,source:address)?.peerLayout=="up","offer layout not propagated")
+  let nowTs=Int64(Date().timeIntervalSince1970)
+  let syncMsg=LayoutSyncPacket.signedMessage(nonce:nonce,timestamp:nowTs,senderRole:"client",layout:"down")
+  let syncFile=root.appendingPathComponent("sync-msg");try syncMsg.write(to:syncFile)
+  let syncSig=try LinkIdentity.openssl(["dgst","-sha256","-sign",pem.path,syncFile.path])
+  var syncPacket=LayoutSyncPacket(nonce:nonce,timestamp:nowTs,senderRole:"client",layout:"down",certificate:cert.base64EncodedString(),signature:syncSig.base64EncodedString())
+  check(LayoutSyncCodec.authenticate(syncPacket,now:nowTs)?.layout=="down","valid layout sync rejected")
+  check(LayoutSyncCodec.authenticate(syncPacket,now:nowTs+300)==nil,"stale layout sync accepted")
+  syncPacket=LayoutSyncPacket(nonce:nonce,timestamp:nowTs,senderRole:"server",layout:"down",certificate:cert.base64EncodedString(),signature:syncSig.base64EncodedString())
+  check(LayoutSyncCodec.authenticate(syncPacket,now:nowTs)==nil,"tampered layout sync role accepted")
   if CommandLine.arguments.count==2&&CommandLine.arguments[1]=="cross" {
    let client=DiscoveryClient.probe(addresses:["127.0.0.1"],ownPin:"",port:24812)
    let server=DiscoveryClient.probe(addresses:["127.0.0.1"],ownPin:"",port:24813)
