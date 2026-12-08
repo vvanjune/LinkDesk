@@ -46,7 +46,17 @@
  #include <cstdlib>
  #include <cstring>
  
-@@ -270,41 +283,49 @@
+@@ -224,8 +237,8 @@ void Client::enter(int32_t xAbs, int32_t yAbs, uint32_t, KeyModifierMask mask, b
+     yAbs = m_relativeRestoreY;
+     LOG_VERBOSE("using relative restore position: %d,%d", xAbs, yAbs);
+   }
+-  m_computer->mouseMove(xAbs, yAbs);
+   m_computer->enter(mask);
++  m_computer->mouseMove(xAbs, yAbs);
+ }
+ 
+ bool Client::leave()
+@@ -270,41 +283,49 @@ void Client::setClipboardDirty(ClipboardID, bool)
  
  void Client::keyDown(KeyID id, KeyModifierMask mask, KeyButton button, const std::string &lang)
  {
@@ -351,3 +361,84 @@
 +private:
 +  bool m_disabled = false;
  };
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -409,29 +409,43 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
+   // is visible on wayland. this was previously an assert, but that's pretty
+   // annoying since it makes the mouse unusable on the server and you'll have to
+   // ssh into your machine to kill it. better to just log a warning.
+-  if (x < dx) {
+-    LOG_WARN(
+-        "on switch, x (%d) is less than the left boundary dx (%d)", //
+-        x, dx
+-    );
+-  }
+-  if (y < dy) {
+-    LOG_WARN(
+-        "on switch, y (%d) is less than the top boundary dy (%d)", //
+-        y, dy
+-    );
+-  }
+-  if (x >= dx + dw) {
+-    LOG_WARN(
+-        "on switch, x (%d) exceeds the right boundary (dx + width = %d)", //
+-        x, dx + dw
+-    );
+-  }
+-  if (y >= dy + dh) {
+-    LOG_WARN(
+-        "on switch, y (%d) exceeds the bottom boundary (dy + height = %d)", //
+-        y, dy + dh
+-    );
++  if (dw > 0 && dh > 0) {
++    if (x < dx) {
++      LOG_WARN(
++          "on switch, x (%d) is less than the left boundary dx (%d); clamping", //
++          x, dx
++      );
++      x = dx;
++    }
++    if (y < dy) {
++      LOG_WARN(
++          "on switch, y (%d) is less than the top boundary dy (%d); clamping", //
++          y, dy
++      );
++      y = dy;
++    }
++    if (x >= dx + dw) {
++      LOG_WARN(
++          "on switch, x (%d) exceeds the right boundary (dx + width = %d); clamping", //
++          x, dx + dw
++      );
++      x = dx + dw - 1;
++    }
++    if (y >= dy + dh) {
++      LOG_WARN(
++          "on switch, y (%d) exceeds the bottom boundary (dy + height = %d); clamping", //
++          y, dy + dh
++      );
++      y = dy + dh - 1;
++    }
++    // Keep cursor clearly visible inside secondary screen edges (avoid 0-pixel edge hiding).
++    if (dst != m_primaryClient && dw > 32 && dh > 32) {
++      const int32_t inset = 8;
++      if (x < dx + inset) x = dx + inset;
++      else if (x > dx + dw - 1 - inset) x = dx + dw - 1 - inset;
++      if (y < dy + inset) y = dy + inset;
++      else if (y > dy + dh - 1 - inset) y = dy + dh - 1 - inset;
++    }
+   }
+ 
+   assert(m_active != nullptr);
+@@ -491,6 +505,11 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
+ 
+     // enter new computer
+     m_active->enter(x, y, m_seqNum, m_primaryClient->getToggleMask(), forScreensaver);
++    if (dst != m_primaryClient) {
++      // Follow enter with an explicit move so secondary desktops (e.g. Windows)
++      // always place and reveal the cursor after m_desks->enter() completes.
++      m_active->mouseMove(x, y);
++    }
+ 
+     if (m_enableClipboard) {
+       // send the clipboard data to new active computer

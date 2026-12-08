@@ -31,6 +31,7 @@ public sealed class Preferences {
  public bool LastSessionRequested {get;set;}
  public bool WakeDisplayOnRemoteInput {get;set;}
  public int SwitchDelay {get;set;}
+ public int ClipboardLimitMB {get;set;}=1;
  public string MapSuper {get;set;}="super";
  public string MapControl {get;set;}="ctrl";
  public string MapOption {get;set;}="alt";
@@ -177,6 +178,10 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   get=>Math.Clamp(preferences.SwitchDelay,0,5000).ToString();
   set{if(int.TryParse(value,out var v))preferences.SwitchDelay=Math.Clamp(v,0,5000);Changed();}
  }
+ public string ClipboardLimitChoice {
+  get=>Math.Clamp(preferences.ClipboardLimitMB,0,50).ToString();
+  set{if(int.TryParse(value,out var v))preferences.ClipboardLimitMB=Math.Clamp(v,0,50);Changed();}
+ }
  public bool AutoDiscover {get=>preferences.AutoDiscover;set{preferences.AutoDiscover=value;Save();Changed();Changed(nameof(CanManualHost));ConfigureDiscovery();}}
  public bool HotspotAutoEnabled {
   get=>preferences.HotspotAutoEnabled;
@@ -277,7 +282,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   if(hotspotDelay is {} hd)hotspotAutoStartDelay=hd;
   folder=profile??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LinkDesk");
   tlsFolder=Path.Combine(folder,"tls");engine=core??Path.Combine(AppContext.BaseDirectory,"core","deskflow-core.exe");
-  observeSystemEvents=systemEvents;desktopState=readiness??WindowsDesktopState.Read;recoveryDelay=delay??TimeSpan.FromSeconds(10);
+  observeSystemEvents=systemEvents;desktopState=readiness??WindowsDesktopState.Read;recoveryDelay=delay??TimeSpan.FromSeconds(3);
   try { preferences=JsonSerializer.Deserialize<Preferences>(File.ReadAllText(Path.Combine(folder,"preferences.json")))??new(); } catch { preferences=new(); }
   preferences.HotspotRules ??= new();
   HotspotRules=new ObservableCollection<HotspotRule>(preferences.HotspotRules);
@@ -514,7 +519,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   using var stream=File.OpenRead(engine);var hash=Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
   if(metadata.RootElement.GetProperty("sha256").GetString()!=hash)throw new InvalidOperationException("显示保护核心校验失败，请重新解压完整安装包。");
  }
- private string DesiredConfiguration()=>string.Join("|",Server,LocalName,PeerName,Server?"":Host,Layout,MapSuper,MapControl,MapOption,MapShift,InvertVertical,InvertHorizontal,VerticalSpeed,HorizontalSpeed,WakeDisplayOnRemoteInput,Server?SwitchDelayChoice:"0",SelectedDevice?.Fingerprint);
+ private string DesiredConfiguration()=>string.Join("|",Server,LocalName,PeerName,Server?"":Host,Layout,MapSuper,MapControl,MapOption,MapShift,InvertVertical,InvertHorizontal,VerticalSpeed,HorizontalSpeed,WakeDisplayOnRemoteInput,Server?SwitchDelayChoice:"0",ClipboardLimitChoice,SelectedDevice?.Fingerprint);
 
  private static bool Name(string s)=>Regex.IsMatch(s,@"^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$");
  private static void RotateLogIfNeeded(string file,long maxBytes=2097152){
@@ -560,8 +565,10 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    var reverse=new Dictionary<string,string>{{"right","left"},{"left","right"},{"up","down"},{"down","up"}};
    var dir=reverse.ContainsKey(Layout)?Layout:"left";
    var switchOption=(Server?InputConfiguration.SwitchDelay(preferences.SwitchDelay):"");
+   var clipLimit=Math.Clamp(preferences.ClipboardLimitMB,0,50);
+   var clipOption=clipLimit>0?$"enableClipboard=true\nclipboardSize={clipLimit}\n":"enableClipboard=false\n";
    File.WriteAllText(config,$"section: links\n\t{LocalName}:\n\t\t{dir} = {PeerName}\n\t{PeerName}:\n\t\t{reverse[dir]} = {LocalName}\nend\n\nsection: options\nend\n");
-   File.WriteAllText(Path.Combine(activeProfile,"LinkDesk.conf"),$"[core]\ncomputerName={LocalName}\ncoreMode={(Server?2:1)}\nprocessMode=0\nport=24800\npreventSleep=false\nwindowsScreenSaverSync=false\nwindowsWakeDisplayOnRemoteInput={WakeDisplayOnRemoteInput.ToString().ToLowerInvariant()}\n[computer_{LocalName}]\nname={LocalName}\n[computer_{PeerName}]\nname={PeerName}\n{(Server?mapping:"")}[client]\nremoteHost={Host}\nlanguageSync=false\ndynamicConnectionInterval=true\n{scrolling}[server]\nexternalConfig=true\nexternalConfigFile={config.Replace('\\','/')}\nprotocol=barrier\nenableClipboard=true\nclipboardSize=3\n{switchOption}[security]\ntlsEnabled=true\ncheckPeerFingerprints=true\n[log]\nlevel=Info\ntoFile=true\nfile={Path.Combine(activeProfile,"linkdesk-core.log").Replace('\\','/')}\n");
+   File.WriteAllText(Path.Combine(activeProfile,"LinkDesk.conf"),$"[core]\ncomputerName={LocalName}\ncoreMode={(Server?2:1)}\nprocessMode=0\nport=24800\npreventSleep=false\nwindowsScreenSaverSync=false\nwindowsWakeDisplayOnRemoteInput={WakeDisplayOnRemoteInput.ToString().ToLowerInvariant()}\n[computer_{LocalName}]\nname={LocalName}\n[computer_{PeerName}]\nname={PeerName}\n{(Server?mapping:"")}[client]\nremoteHost={Host}\nlanguageSync=false\ndynamicConnectionInterval=true\n{scrolling}[server]\nexternalConfig=true\nexternalConfigFile={config.Replace('\\','/')}\nprotocol=barrier\n{clipOption}{switchOption}[security]\ntlsEnabled=true\ncheckPeerFingerprints=true\n[log]\nlevel=Info\ntoFile=true\nfile={Path.Combine(activeProfile,"linkdesk-core.log").Replace('\\','/')}\n");
    activeConfiguration=DesiredConfiguration();
  }
  private void Launch() {

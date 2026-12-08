@@ -96,11 +96,13 @@ enum LinkConfiguration {
         default: return "left"
         }
     }
-    static func settings(local: String, peer: String, server: Bool, host: String, layout: String, configPath: String, input: LinkInputSettings = LinkInputSettings(), wakeDisplay: Bool = false, switchDelay: Int = 0, logPath: String? = nil) throws -> String {
+    static func settings(local: String, peer: String, server: Bool, host: String, layout: String, configPath: String, input: LinkInputSettings = LinkInputSettings(), wakeDisplay: Bool = false, switchDelay: Int = 0, logPath: String? = nil, clipboardLimitMB: Int = 1) throws -> String {
         guard validName(local), validName(peer), local != peer else { throw NSError(domain: "LinkDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "电脑名称只能包含英文字母、数字、点、短横线和下划线，而且两台不能重名。"] ) }
         guard server || validHost(host) else { throw NSError(domain: "LinkDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "请输入有效的共享端 IP 地址或主机名。"] ) }
         guard input.valid else { throw NSError(domain: "LinkDesk", code: 3, userInfo: [NSLocalizedDescriptionKey: "请使用有效的按键映射及 0.1–10 倍滚动速度。"] ) }
         guard switchDelay >= 0, switchDelay <= 5000 else { throw NSError(domain: "LinkDesk", code: 4, userInfo: [NSLocalizedDescriptionKey: "切换停留时间须在 0–5000 毫秒之间。"] ) }
+        let clampedClipboard = min(max(clipboardLimitMB, 0), 50)
+        let clipboardOption = clampedClipboard > 0 ? "enableClipboard=true\nclipboardSize=\(clampedClipboard)" : "enableClipboard=false"
         let switchOption = server && switchDelay > 0 ? "enableSwitchDelay=true\nswitchDelay=\(switchDelay)\n" : ""
         return """
         [core]
@@ -133,8 +135,7 @@ enum LinkConfiguration {
         externalConfig=true
         externalConfigFile=\(configPath)
         protocol=barrier
-        enableClipboard=true
-        clipboardSize=3
+        \(clipboardOption)
         \(switchOption)[security]
         tlsEnabled=true
         checkPeerFingerprints=true

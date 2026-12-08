@@ -26,45 +26,54 @@ final class CoreChannel {
             guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { return }
             withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
             address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            var descriptor: Int32 = -1
-            for _ in 0..<32 {
-                self.lock.lock(); let cancelled = self.stopped; self.lock.unlock(); if cancelled { return }
-                let candidate = socket(AF_UNIX, SOCK_STREAM, 0); guard candidate >= 0 else { return }
-                let result = withUnsafePointer(to: &address) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(candidate, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+
+            for sessionAttempt in 0..<4 {
+                if sessionAttempt > 0 {
+                    usleep(400_000)
                 }
-                if result == 0 { descriptor = candidate; break }
-                Darwin.close(candidate); usleep(250_000)
-            }
-            guard descriptor >= 0 else {
-                self.lock.lock(); let report = !self.stopped; self.lock.unlock()
-                if report { DispatchQueue.main.async { onClosed() } }
-                return
-            }
-            var one: Int32 = 1
-            setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            self.lock.lock()
-            if self.stopped { self.lock.unlock(); Darwin.close(descriptor); return }
-            self.fd = descriptor; self.lock.unlock()
-            self.send("hello=LinkDesk")
-            var pending = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = Darwin.read(descriptor, &buffer, buffer.count)
-                if count <= 0 { break }
-                pending.append(contentsOf: buffer.prefix(count))
-                while let index = pending.firstIndex(of: 10) {
-                    let line = String(decoding: pending.prefix(upTo: index), as: UTF8.self)
-                    pending.removeSubrange(...index)
-                    if line.hasPrefix("versionMismatch=") { self.send("hello=" + line.dropFirst(16)); continue }
-                    DispatchQueue.main.async { onMessage(line) }
+                var descriptor: Int32 = -1
+                let maxTries = sessionAttempt == 0 ? 32 : 4
+                for _ in 0..<maxTries {
+                    self.lock.lock(); let cancelled = self.stopped; self.lock.unlock(); if cancelled { return }
+                    let candidate = socket(AF_UNIX, SOCK_STREAM, 0); guard candidate >= 0 else { return }
+                    let result = withUnsafePointer(to: &address) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(candidate, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+                    }
+                    if result == 0 { descriptor = candidate; break }
+                    Darwin.close(candidate); usleep(250_000)
                 }
-                if pending.count > 65536 { break }
+                guard descriptor >= 0 else {
+                    self.lock.lock(); let report = !self.stopped; self.lock.unlock()
+                    if report { DispatchQueue.main.async { onClosed() } }
+                    return
+                }
+                var one: Int32 = 1
+                setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                self.lock.lock()
+                if self.stopped { self.lock.unlock(); Darwin.close(descriptor); return }
+                self.fd = descriptor; self.lock.unlock()
+                self.send("hello=LinkDesk")
+                var pending = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = Darwin.read(descriptor, &buffer, buffer.count)
+                    if count <= 0 { break }
+                    pending.append(contentsOf: buffer.prefix(count))
+                    while let index = pending.firstIndex(of: 10) {
+                        let line = String(decoding: pending.prefix(upTo: index), as: UTF8.self)
+                        pending.removeSubrange(...index)
+                        if line.hasPrefix("versionMismatch=") { self.send("hello=" + line.dropFirst(16)); continue }
+                        DispatchQueue.main.async { onMessage(line) }
+                    }
+                    if pending.count > 65536 { break }
+                }
+                self.lock.lock()
+                if self.fd == descriptor { self.fd = -1 }
+                let shouldRetry = !self.stopped
+                self.lock.unlock()
+                Darwin.close(descriptor)
+                if !shouldRetry { return }
             }
-            self.lock.lock()
-            if self.fd == descriptor { self.fd = -1 }
-            let reportClosure = !self.stopped
-            self.lock.unlock()
-            Darwin.close(descriptor)
+            self.lock.lock(); let reportClosure = !self.stopped; self.lock.unlock()
             if reportClosure { DispatchQueue.main.async { onClosed() } }
         }
     }
@@ -138,6 +147,7 @@ final class LinkModel: ObservableObject {
     @Published var autoStartOnLaunch = false { didSet { defaults.set(autoStartOnLaunch, forKey: "autoStartOnLaunch"); if !autoStartOnLaunch { cancelAutomaticStart() } } }
     @Published var wakeDisplayOnRemoteInput = false { didSet { defaults.set(wakeDisplayOnRemoteInput, forKey: "wakeDisplayOnRemoteInput") } }
     @Published var switchDelay = 0 { didSet { defaults.set(switchDelay, forKey: "switchDelay") } }
+    @Published var clipboardLimitMB = 1 { didSet { defaults.set(clipboardLimitMB, forKey: "clipboardLimitMB") } }
     private var lastSessionRequested = false
     private var startupWork: DispatchWorkItem?
     private var startupRevision = UUID()
@@ -265,7 +275,7 @@ final class LinkModel: ObservableObject {
     private var initialized = false
     let settingsDir: URL
     let engine: URL
-    init(defaults: UserDefaults = .standard, profile: URL? = nil, engine: URL? = nil, observeSystemEvents: Bool = true, hasDeviceControl: @escaping () -> Bool = { AXIsProcessTrusted() }, desktopState: @escaping () -> MacDesktopSnapshot = MacDesktopState.read, foreignCore: (() -> Bool)? = nil, recoveryDelay: TimeInterval = 10, ipcPath: String? = nil, failureNotice: TimeInterval = 30, failureEscalate: TimeInterval = 60, hotspotAutoStartDelay: TimeInterval = 1.5) {
+    init(defaults: UserDefaults = .standard, profile: URL? = nil, engine: URL? = nil, observeSystemEvents: Bool = true, hasDeviceControl: @escaping () -> Bool = { AXIsProcessTrusted() }, desktopState: @escaping () -> MacDesktopSnapshot = MacDesktopState.read, foreignCore: (() -> Bool)? = nil, recoveryDelay: TimeInterval = 3, ipcPath: String? = nil, failureNotice: TimeInterval = 30, failureEscalate: TimeInterval = 60, hotspotAutoStartDelay: TimeInterval = 1.5) {
         self.failureNotice = failureNotice; self.failureEscalate = failureEscalate
         self.hotspotAutoStartDelay = hotspotAutoStartDelay
         self.defaults = defaults; self.settingsDir = profile ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/LinkDesk")
@@ -277,6 +287,7 @@ final class LinkModel: ObservableObject {
         autoStartOnLaunch = d.bool(forKey: "autoStartOnLaunch")
         wakeDisplayOnRemoteInput = d.bool(forKey: "wakeDisplayOnRemoteInput")
         switchDelay = d.integer(forKey: "switchDelay")
+        clipboardLimitMB = d.object(forKey: "clipboardLimitMB") as? Int ?? 1
         lastSessionRequested = d.bool(forKey: "lastSessionRequested")
         if let rawRules = d.data(forKey: "hotspotRules"),
            let decoded = try? JSONDecoder().decode([HotspotRule].self, from: rawRules) {
@@ -393,7 +404,7 @@ final class LinkModel: ObservableObject {
         }
         scheduleRecovery("网络变化")
     }
-    private var configurationSignature: String { "\(server)|\(localName)|\(peerName)|\(server ? "" : host)|\(layout)|\(inputSettings)|\(wakeDisplayOnRemoteInput)|\(switchDelay)|\(selectedDevice?.fingerprint ?? "")" }
+    private var configurationSignature: String { "\(server)|\(localName)|\(peerName)|\(server ? "" : host)|\(layout)|\(inputSettings)|\(wakeDisplayOnRemoteInput)|\(switchDelay)|\(clipboardLimitMB)|\(selectedDevice?.fingerprint ?? "")" }
     private func probeCore(_ completion: @escaping (Bool) -> Void) {
         guard coreReady, let channel = channel else { completion(false); return }
         let nonce = UUID().uuidString; probeNonce = nonce; probeCompletion = completion
@@ -792,7 +803,7 @@ final class LinkModel: ObservableObject {
             let coreLog = session.appendingPathComponent("linkdesk-core.log")
             rotateLogIfNeeded(coreLog)
             let config = session.appendingPathComponent("linkdesk-server.conf")
-            let text = try LinkConfiguration.settings(local: localName, peer: peerName, server: server, host: host, layout: layout, configPath: config.path, input: inputSettings, wakeDisplay: wakeDisplayOnRemoteInput, switchDelay: server ? switchDelay : 0, logPath: coreLog.path)
+            let text = try LinkConfiguration.settings(local: localName, peer: peerName, server: server, host: host, layout: layout, configPath: config.path, input: inputSettings, wakeDisplay: wakeDisplayOnRemoteInput, switchDelay: server ? switchDelay : 0, logPath: coreLog.path, clipboardLimitMB: clipboardLimitMB)
             try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
             try text.write(to: session.appendingPathComponent("LinkDesk.conf"), atomically: true, encoding: .utf8)
             try LinkConfiguration.links(local: localName, peer: peerName, layout: layout).write(to: config, atomically: true, encoding: .utf8)
@@ -1543,6 +1554,20 @@ struct RootView: View {
                     }
                 }
             }
+        }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
+        VStack(alignment: .leading, spacing: 16) {
+            Text("传输与剪贴板").font(.headline)
+            HStack(spacing: 12) {
+                Text("剪贴板同步上限").frame(width: 110, alignment: .leading)
+                Picker("剪贴板同步上限", selection: $model.clipboardLimitMB) {
+                    Text("关闭剪贴板同步").tag(0)
+                    Text("1 MB（推荐，防大图卡顿）").tag(1)
+                    Text("3 MB").tag(3)
+                    Text("10 MB").tag(10)
+                }.labelsHidden().frame(width: 220).onChange(of: model.clipboardLimitMB) { _ in model.saveAndApply() }
+                Spacer()
+            }
+            Text("剪贴板与键鼠共用同一加密通道，限制单次同步上限可防止切屏时传输大图造成鼠标短暂卡顿。").font(.caption).foregroundStyle(.secondary)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
         VStack(alignment: .leading, spacing: 16) {
             Text("显示保护").font(.headline)
