@@ -178,17 +178,16 @@ diff --git a/src/lib/platform/OSXComputer.h b/src/lib/platform/OSXComputer.h
 index 4a35070..2e96382 100644
 --- a/src/lib/platform/OSXComputer.h
 +++ b/src/lib/platform/OSXComputer.h
-@@ -38,6 +38,9 @@ class Mutex;
+@@ -38,6 +38,8 @@ class Mutex;
  class Thread;
  class OSXKeyState;
  class OSXScreenSaver;
 +#include <atomic>
-+#include <chrono>
 +struct MacDisplayWakeState;
  class IEventQueue;
  class Mutex;
  
-@@ -48,6 +51,7 @@ public:
+@@ -48,6 +50,7 @@ public:
    OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync = false);
  
    virtual ~OSXComputer();
@@ -196,7 +195,7 @@ index 4a35070..2e96382 100644
  
    IEventQueue *getEvents() const
    {
-@@ -286,6 +290,27 @@ private:
+@@ -286,6 +289,20 @@ private:
    CFRunLoopRef m_pmRunloop;
    io_connect_t m_pmRootPort;
    IOPMAssertionID m_userActivityAssertionID = kIOPMNullAssertionID;
@@ -214,18 +213,11 @@ index 4a35070..2e96382 100644
 +  double m_trackpadRemX = 0.0;
 +  double m_trackpadRemY = 0.0;
 +  std::atomic<bool> m_remoteCaptured{false};
-+  CGPoint m_frozenCursorPos{0, 0};
-+  std::chrono::steady_clock::time_point m_lastRelockAt{};
-+  void enforceRemoteCursorLock();
-+  void flushPendingRemoteMotion();
-+  int32_t m_pendingRemoteDX = 0;
-+  int32_t m_pendingRemoteDY = 0;
-+  std::chrono::steady_clock::time_point m_lastRemoteMotionSentAt{};
  
    // hot key stuff
    HotKeyMap m_hotKeys;
 diff --git a/src/lib/platform/OSXComputer.mm b/src/lib/platform/OSXComputer.mm
-index a09d3f4..e967d44 100644
+index a09d3f4..a22fb11 100644
 --- a/src/lib/platform/OSXComputer.mm
 +++ b/src/lib/platform/OSXComputer.mm
 @@ -34,6 +34,10 @@
@@ -239,7 +231,7 @@ index a09d3f4..e967d44 100644
  #include <AvailabilityMacros.h>
  #include <IOKit/hidsystem/event_status_driver.h>
  #include <dispatch/dispatch.h>
-@@ -82,6 +86,42 @@ static inline bool needsEventNumber()
+@@ -82,6 +86,18 @@ static inline bool needsEventNumber()
  
  bool OSXComputer::s_testedForGHOM = false;
  bool OSXComputer::s_hasGHOM = false;
@@ -255,34 +247,10 @@ index a09d3f4..e967d44 100644
 +  const auto result = IOPMAssertionDeclareUserActivity(CFSTR("LinkDesk actual remote input"), kIOPMUserActiveLocal, &computer->m_userActivityAssertionID);
 +  LOG_INFO("LinkDesk explicit display wake: remote %s; once per observed off cycle; result=%d", reason, result);
 +}
-+
-+void OSXComputer::enforceRemoteCursorLock()
-+{
-+  if (!m_isPrimary || !m_remoteCaptured.load(std::memory_order_acquire)) {
-+    return;
-+  }
-+  CGAssociateMouseAndMouseCursorPosition(false);
-+  CGWarpMouseCursorPosition(m_frozenCursorPos);
-+  if (CGCursorIsVisible()) {
-+    CGDisplayHideCursor(m_displayID);
-+  }
-+}
-+
-+void OSXComputer::flushPendingRemoteMotion()
-+{
-+  if (m_pendingRemoteDX != 0 || m_pendingRemoteDY != 0) {
-+    const int32_t dx = m_pendingRemoteDX;
-+    const int32_t dy = m_pendingRemoteDY;
-+    m_pendingRemoteDX = 0;
-+    m_pendingRemoteDY = 0;
-+    m_lastRemoteMotionSentAt = std::chrono::steady_clock::now();
-+    sendEvent(EventTypes::PrimaryComputerMotionOnSecondary, MotionInfo::alloc(dx, dy));
-+  }
-+}
  
  OSXComputer::OSXComputer(IEventQueue *events, bool isPrimary, bool enableLangSync)
      : PlatformComputer(events),
-@@ -182,10 +222,51 @@ static inline bool needsEventNumber()
+@@ -182,10 +198,51 @@ static inline bool needsEventNumber()
  
    // install the platform event queue
    m_events->adoptBuffer(new OSXEventQueueBuffer(m_events));
@@ -334,7 +302,7 @@ index a09d3f4..e967d44 100644
    disable();
  
    m_events->adoptBuffer(nullptr);
-@@ -668,6 +749,10 @@ static inline bool needsEventNumber()
+@@ -668,6 +725,10 @@ static inline bool needsEventNumber()
  
  void OSXComputer::hideCursor()
  {
@@ -345,7 +313,7 @@ index a09d3f4..e967d44 100644
    LOG_DEBUG("hiding cursor");
  
    CFStringRef propertyString = CFStringCreateWithCString(nullptr, "SetsCursorInBackground", kCFStringEncodingMacRoman);
-@@ -695,7 +780,7 @@ static inline bool needsEventNumber()
+@@ -695,7 +756,7 @@ static inline bool needsEventNumber()
    m_clipboardTimer = m_events->newTimer(1.0, nullptr);
    m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
  
@@ -354,29 +322,25 @@ index a09d3f4..e967d44 100644
    m_events->addHandler(EventTypes::Timer, m_axTimer, [this](const auto &) { checkAXPermissions(); });
  
    if (m_isPrimary) {
-@@ -750,6 +835,9 @@ static inline bool needsEventNumber()
+@@ -750,6 +811,7 @@ static inline bool needsEventNumber()
  
  void OSXComputer::disable()
  {
-+  m_pendingRemoteDX = 0;
-+  m_pendingRemoteDY = 0;
 +  m_remoteCaptured.store(false, std::memory_order_release);
    showCursor();
  
    // FIXME -- stop watching jump zones, stop capturing input
-@@ -791,6 +879,11 @@ static inline bool needsEventNumber()
+@@ -791,6 +853,9 @@ static inline bool needsEventNumber()
  
  void OSXComputer::enter()
  {
 +  m_remoteCaptured.store(false, std::memory_order_release);
-+  m_pendingRemoteDX = 0;
-+  m_pendingRemoteDY = 0;
 +  m_trackpadRemX = 0.0;
 +  m_trackpadRemY = 0.0;
    m_isOnComputer = true;
    showCursor();
  
-@@ -802,12 +895,8 @@ static inline bool needsEventNumber()
+@@ -802,12 +867,8 @@ static inline bool needsEventNumber()
      // reset buttons
      m_buttonState.reset();
  
@@ -391,35 +355,15 @@ index a09d3f4..e967d44 100644
  
      avoidSupression();
    }
-@@ -820,6 +909,14 @@ static inline bool needsEventNumber()
- 
- void OSXComputer::leave()
- {
-+  if (m_isPrimary) {
-+    CGEventRef posEvent = CGEventCreate(nullptr);
-+    if (posEvent != nullptr) {
-+      m_frozenCursorPos = CGEventGetLocation(posEvent);
-+      CFRelease(posEvent);
-+    }
-+  }
-+
-   hideCursor();
- 
-   if (m_isPrimary) {
-@@ -829,6 +926,12 @@ static inline bool needsEventNumber()
+@@ -829,6 +890,7 @@ static inline bool needsEventNumber()
      // a client (onMouseMove reads raw deltas instead). must follow hideCursor(),
      // which re-associates. re-coupled in enter()/disable().
      CGAssociateMouseAndMouseCursorPosition(false);
-+    CGWarpMouseCursorPosition(m_frozenCursorPos);
-+    m_pendingRemoteDX = 0;
-+    m_pendingRemoteDY = 0;
-+    m_lastRemoteMotionSentAt = std::chrono::steady_clock::now();
-+    m_lastRelockAt = m_lastRemoteMotionSentAt;
 +    m_remoteCaptured.store(true, std::memory_order_release);
    }
  
    // now off computer
-@@ -857,20 +960,26 @@ static inline bool needsEventNumber()
+@@ -857,20 +919,26 @@ static inline bool needsEventNumber()
  void OSXComputer::openScreensaver(bool notify)
  {
    m_screensaverNotify = notify;
@@ -448,7 +392,7 @@ index a09d3f4..e967d44 100644
    if (activate) {
      m_screensaver->activate();
    } else {
-@@ -990,6 +1099,8 @@ static inline bool needsEventNumber()
+@@ -990,6 +1058,8 @@ static inline bool needsEventNumber()
  bool OSXComputer::onMouseMove(CGEventRef event)
  {
    if (m_isOnComputer) {
@@ -457,7 +401,7 @@ index a09d3f4..e967d44 100644
      // motion on primary computer.  the event may have been queued a while, so
      // query the live cursor position rather than the stale event position.
      CGEventRef posEvent = CGEventCreate(NULL);
-@@ -1003,7 +1114,7 @@ static inline bool needsEventNumber()
+@@ -1003,7 +1073,7 @@ static inline bool needsEventNumber()
      CGFloat x = mx - m_xCursor;
      CGFloat y = my - m_yCursor;
  
@@ -466,26 +410,8 @@ index a09d3f4..e967d44 100644
        return true;
      }
  
-@@ -1014,13 +1125,43 @@ static inline bool needsEventNumber()
-   } else {
-     // motion on secondary computer.  the cursor is frozen (see leave()), so read
+@@ -1016,6 +1086,14 @@ static inline bool needsEventNumber()
      // raw deltas from the event instead of diffing position.
-+    if (m_isPrimary && m_remoteCaptured.load(std::memory_order_acquire)) {
-+      const CGPoint livePos = CGEventGetLocation(event);
-+      const double driftX = std::fabs(livePos.x - m_frozenCursorPos.x);
-+      const double driftY = std::fabs(livePos.y - m_frozenCursorPos.y);
-+      if (driftX > 1.5 || driftY > 1.5) {
-+        const auto now = std::chrono::steady_clock::now();
-+        if (now - m_lastRelockAt >= std::chrono::milliseconds(80)) {
-+          m_lastRelockAt = now;
-+          LOG_INFO(
-+              "LinkDesk cursor drift detected while remote (%.1f, %.1f -> %.1f, %.1f); re-locking cursor",
-+              m_frozenCursorPos.x, m_frozenCursorPos.y, livePos.x, livePos.y
-+          );
-+          enforceRemoteCursorLock();
-+        }
-+      }
-+    }
      int32_t dx = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
      int32_t dy = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
 +    if (m_remotePointerScale != 1.0) {
@@ -499,37 +425,7 @@ index a09d3f4..e967d44 100644
  
      LOG_VERBOSE("mouse delta %+d,%+d", dx, dy);
  
-     if (dx != 0 || dy != 0) {
--      sendEvent(EventTypes::PrimaryComputerMotionOnSecondary, MotionInfo::alloc(dx, dy));
-+      m_pendingRemoteDX += dx;
-+      m_pendingRemoteDY += dy;
-+      const auto now = std::chrono::steady_clock::now();
-+      const bool fastFlick = std::abs(m_pendingRemoteDX) >= 32 || std::abs(m_pendingRemoteDY) >= 32;
-+      if (fastFlick || (now - m_lastRemoteMotionSentAt) >= std::chrono::milliseconds(4)) {
-+        flushPendingRemoteMotion();
-+      }
-     }
-   }
- 
-@@ -1684,11 +1825,17 @@ static inline bool needsEventNumber()
-   case kCGEventLeftMouseDown:
-   case kCGEventRightMouseDown:
-   case kCGEventOtherMouseDown:
-+    if (computer->m_remoteCaptured.load(std::memory_order_acquire)) {
-+      computer->flushPendingRemoteMotion();
-+    }
-     computer->onMouseButton(true, CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) + 1);
-     break;
-   case kCGEventLeftMouseUp:
-   case kCGEventRightMouseUp:
-   case kCGEventOtherMouseUp:
-+    if (computer->m_remoteCaptured.load(std::memory_order_acquire)) {
-+      computer->flushPendingRemoteMotion();
-+    }
-     computer->onMouseButton(false, CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) + 1);
-     break;
-   case kCGEventLeftMouseDragged:
-@@ -1699,12 +1846,38 @@ static inline bool needsEventNumber()
+@@ -1699,12 +1777,35 @@ static inline bool needsEventNumber()
      // the move below instead of returning (leaking) it to local apps.
      computer->onMouseMove(event);
      break;
@@ -564,21 +460,18 @@ index a09d3f4..e967d44 100644
 +        computer->m_trackpadRemX = scaledX - static_cast<double>(xDelta);
 +      }
 +    }
-+    if (computer->m_remoteCaptured.load(std::memory_order_acquire)) {
-+      computer->flushPendingRemoteMotion();
-+    }
 +    computer->onMouseWheel(xDelta, yDelta);
      break;
 +  }
    case kCGEventKeyDown:
    case kCGEventKeyUp:
    case kCGEventFlagsChanged:
-@@ -1714,11 +1887,21 @@ static inline bool needsEventNumber()
+@@ -1714,11 +1815,21 @@ static inline bool needsEventNumber()
      // Re-enable our event-tap if we still have accessibility permissions
      if (computer->checkAXPermissions()) {
        CGEventTapEnable(computer->m_eventTapPort, true);
 +      if (computer->m_remoteCaptured.load(std::memory_order_acquire)) {
-+        computer->enforceRemoteCursorLock();
++        CGAssociateMouseAndMouseCursorPosition(false);
 +      }
        LOG_INFO("quartz event tap was disabled by timeout, re-enabling");
      }
@@ -589,14 +482,14 @@ index a09d3f4..e967d44 100644
 +    if (computer->checkAXPermissions()) {
 +      CGEventTapEnable(computer->m_eventTapPort, true);
 +      if (computer->m_remoteCaptured.load(std::memory_order_acquire)) {
-+        computer->enforceRemoteCursorLock();
++        CGAssociateMouseAndMouseCursorPosition(false);
 +      }
 +      LOG_INFO("quartz event tap re-enabled after user input disable");
 +    }
      break;
    case NX_NULLEVENT:
      break;
-@@ -1737,7 +1920,7 @@ static inline bool needsEventNumber()
+@@ -1737,7 +1848,7 @@ static inline bool needsEventNumber()
      LOG_VERBOSE("unknown quartz event type: 0x%02x", type);
    }
  
