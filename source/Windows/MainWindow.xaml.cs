@@ -27,6 +27,7 @@ public partial class MainWindow : Window {
   DataContext=Model;
   Model.PropertyChanged+=Model_PropertyChanged;
   Loaded+=(_,_)=>UpdateArrangementCanvas();
+  PeerCard.LostMouseCapture+=PeerCard_LostMouseCapture;
   using(var iconStream=Application.GetResourceStream(new Uri("pack://application:,,,/Assets/LinkDesk.ico")).Stream){using var source=new System.Drawing.Icon(iconStream);trayIcon=(System.Drawing.Icon)source.Clone();}
   tray=new Forms.NotifyIcon{Icon=trayIcon,Text="LinkDesk",Visible=true};
   var menu=new Forms.ContextMenuStrip();
@@ -181,6 +182,12 @@ public partial class MainWindow : Window {
    string next=NearestLayout(center,w,h);
    hoverLayout=null;
    Model.ApplyLayoutFromUser(next);
+   UpdateArrangementCanvas();
+  }
+  private void PeerCard_LostMouseCapture(object s,MouseEventArgs e){
+   if(!draggingPeer)return;
+   draggingPeer=false;
+   hoverLayout=null;
    UpdateArrangementCanvas();
   }
 }

@@ -382,7 +382,7 @@ final class DiscoveryResponder {
             if done { return }
             while true {
                 var sender = sockaddr_in(); var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-                var bytes = [UInt8](repeating: 0, count: 1024)
+                var bytes = [UInt8](repeating: 0, count: 8192)
                 let count = withUnsafeMutablePointer(to: &sender) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         Darwin.recvfrom(fd, &bytes, bytes.count, 0, $0, &length)
@@ -401,7 +401,8 @@ final class DiscoveryResponder {
                     }
                     continue
                 }
-                guard let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: rawPacket),
+                guard count <= 1024,
+                      let query = try? JSONDecoder().decode(DiscoveryQuery.self, from: rawPacket),
                       query.valid,
                       query.version == 2 || (query.name == name && role == "server"),
                       let address = DiscoveryNetwork.route(to: sender) else { continue }

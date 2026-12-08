@@ -35,6 +35,18 @@ import CryptoKit
   check(LayoutSyncCodec.authenticate(syncPacket,now:nowTs+300)==nil,"stale layout sync accepted")
   syncPacket=LayoutSyncPacket(nonce:nonce,timestamp:nowTs,senderRole:"server",layout:"down",certificate:cert.base64EncodedString(),signature:syncSig.base64EncodedString())
   check(LayoutSyncCodec.authenticate(syncPacket,now:nowTs)==nil,"tampered layout sync role accepted")
+  // Verify LayoutSyncPacket JSON payload exceeds legacy 1024B buffer and DiscoveryResponder receives it over UDP
+  let encodedSync = try JSONEncoder().encode(syncPacket)
+  check(encodedSync.count > 1024, "expected signed LayoutSyncPacket to exceed 1024 bytes")
+  let syncSem=DispatchSemaphore(value:0)
+  var receivedLayout=""
+  let responder=DiscoveryResponder()
+  let testPort:UInt16=24891
+  if responder.start(name:name,identity:pem,role:"server",port:testPort,onLayoutSync:{_,_,layout in receivedLayout=layout;syncSem.signal()}) {
+   LayoutSyncCodec.send(layout:"up",senderRole:"client",identity:pem,targets:["127.0.0.1"],port:testPort)
+   check(syncSem.wait(timeout:.now()+3) == .success && receivedLayout == "up","DiscoveryResponder dropped LayoutSyncPacket over UDP")
+   responder.stop()
+  }
   if CommandLine.arguments.count==2&&CommandLine.arguments[1]=="cross" {
    let client=DiscoveryClient.probe(addresses:["127.0.0.1"],ownPin:"",port:24812)
    let server=DiscoveryClient.probe(addresses:["127.0.0.1"],ownPin:"",port:24813)

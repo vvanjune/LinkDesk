@@ -219,7 +219,10 @@ public sealed class DiscoveryClient : IDisposable {
   }
  }
  private static IEnumerable<IPAddress> BroadcastAddresses() {
-  foreach(var adapter in NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up&&n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)))
+  var all=NetworkInterface.GetAllNetworkInterfaces().Where(n=>n.OperationalStatus==OperationalStatus.Up&&n.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)).ToArray();
+  var physical=all.Where(n=>!HotspotPolicy.IsVirtualAdapter(n)).ToArray();
+  var source=physical.Length>0?physical:all;
+  foreach(var adapter in source)
    foreach(var entry in adapter.GetIPProperties().UnicastAddresses.Where(a=>a.Address.AddressFamily==AddressFamily.InterNetwork&&HotspotPolicy.IsUsableIPv4(a.Address.ToString()))) {
     var ip=entry.Address.GetAddressBytes();var mask=entry.IPv4Mask.GetAddressBytes();
     if(ip.Length==4&&mask.Length==4&&mask.Any(b=>b!=0))yield return new IPAddress(ip.Zip(mask,(a,m)=>(byte)(a|~m)).ToArray());

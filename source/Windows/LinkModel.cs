@@ -401,6 +401,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    await Task.Delay(350,cts.Token);
    if(!disposed&&!cts.IsCancellationRequested)SaveAndApply();
   }catch(OperationCanceledException){}
+  catch(Exception e){Log("输入设置自动应用失败："+e.Message);}
  }
  private void NetworkChanged(object? sender,EventArgs e)=>Application.Current.Dispatcher.BeginInvoke(NetworkSignal);
  internal void NetworkSignal(){if(disposed)return;Changed(nameof(Address));if(!HotspotStandby){if(AutoDiscover&&announcement is null)ConfigureDiscovery();discovery?.Refresh();}RequestRecovery("网络变化");}
@@ -468,34 +469,38 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
   }else if(desired&&!disposed){Status="等待桌面或恢复设置就绪";Detail="已正常退出旧核心；桌面可用后再继续，停止可取消。";if(settingsPending)ApplyPendingSettings();}
  }
  public async void SaveAndApply(){
-  CancelInputApply();
-  Save();
-  if(!desired)return;
-  settingsPending=true;
-  if(recovery.Blocked){
-   if(child is {HasExited:false}&&pipe?.IsConnected==true&&await ProbeCore()){
-    recovery.StartSession();
-    Log("检测到核心仍可响应，已恢复设置热重载。");
-    ApplyPendingSettings();
-   }else{
-    Detail="当前共享已暂停自动恢复，请先点击“停止共享”并重新启动以应用新设置。";
-    Log("设置已保存，但核心处于阻塞状态，等待用户手动重启。");
+  try{
+   CancelInputApply();
+   Save();
+   if(!desired)return;
+   settingsPending=true;
+   if(recovery.Blocked){
+    if(child is {HasExited:false}&&pipe?.IsConnected==true&&await ProbeCore()){
+     recovery.StartSession();
+     Log("检测到核心仍可响应，已恢复设置热重载。");
+     ApplyPendingSettings();
+    }else{
+     Detail="当前共享已暂停自动恢复，请先点击“停止共享”并重新启动以应用新设置。";
+     Log("设置已保存，但核心处于阻塞状态，等待用户手动重启。");
+    }
+    return;
    }
-   return;
-  }
-  ApplyPendingSettings();
+   ApplyPendingSettings();
+  }catch(Exception e){Log("保存并应用设置失败："+e.Message);}
  }
  private async void ApplyPendingSettings(){
-  var stopped=stopRevision;
-  while(!disposed&&desired&&restarting&&stopped==stopRevision)await Task.Delay(50);
-  if(disposed||!desired||!settingsPending||stopped!=stopRevision||recovery.Blocked)return;
-  if(!DesktopReady){await Task.Delay(1000);if(stopped==stopRevision)ApplyPendingSettings();return;}
-  if(!Running&&!restartPending)return;
-  if(Running&&DesiredConfiguration()==activeConfiguration){settingsPending=false;return;}
-  restarting=true;
-  try{await ReloadCore("设置更改");}
-  catch(Exception e){recovery.Block();Status="重载失败";Detail=e.Message;Log("设置重载失败："+e.Message);}
-  finally{restarting=false;}
+  try{
+   var stopped=stopRevision;
+   while(!disposed&&desired&&restarting&&stopped==stopRevision)await Task.Delay(50);
+   if(disposed||!desired||!settingsPending||stopped!=stopRevision||recovery.Blocked)return;
+   if(!DesktopReady){await Task.Delay(1000);if(stopped==stopRevision)ApplyPendingSettings();return;}
+   if(!Running&&!restartPending)return;
+   if(Running&&DesiredConfiguration()==activeConfiguration){settingsPending=false;return;}
+   restarting=true;
+   try{await ReloadCore("设置更改");}
+   catch(Exception e){recovery.Block();Status="重载失败";Detail=e.Message;Log("设置重载失败："+e.Message);}
+   finally{restarting=false;}
+  }catch(Exception e){Log("应用挂起设置失败："+e.Message);}
  }
  public void Save() { try {peers?.SetInput(CurrentInput());Directory.CreateDirectory(folder);File.WriteAllText(Path.Combine(folder,"preferences.json"),JsonSerializer.Serialize(preferences,new JsonSerializerOptions{WriteIndented=true}));ConfigureDiscovery();}catch(Exception e){MessageBox.Show("保存失败："+e.Message,"LinkDesk");} }
  private void Log(string line) {
@@ -812,6 +817,7 @@ public sealed class LinkModel : INotifyPropertyChanged, IDisposable {
    if(disposed||cts.IsCancellationRequested||!HotspotAutoEnabled||HotspotStandby||stoppedManuallyOnCurrentNetwork||Running||desired||restarting||SelectedDevice is null||!DesktopReady)return;
    StartInternal(automaticByHotspot:true);
   }catch(OperationCanceledException){}
+  catch(Exception e){Log("热点自动启动失败："+e.Message);}
  }
  private void LogOnDispatcher(string line)=>Application.Current.Dispatcher.BeginInvoke(()=>Log(line));
  private void SendStop(){try{if(pipe?.IsConnected==true){var bytes=Encoding.UTF8.GetBytes("stop\n");pipe.Write(bytes);pipe.Flush();}}catch{}}

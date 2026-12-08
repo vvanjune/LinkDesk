@@ -714,10 +714,11 @@ final class LinkModel: ObservableObject {
         append(reason + "：请求连接核心正常退出并重新启动。")
         generation = UUID(); let token = generation; restartPending = true
         channel?.send("stop"); channel?.disconnect(); channel = nil; coreReady = false; connected = false
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let deadline = Date().addingTimeInterval(5)
             while owned.isRunning && Date() < deadline { usleep(50_000) }
             DispatchQueue.main.async {
+                guard let self = self else { return }
                 self.restarting = false
                 guard self.generation == token else { return }
                 guard !owned.isRunning else { self.recoveryBlocked = true; self.title = "等待旧共享进程退出"; self.detail = "自动重载已暂停，避免强制终止后反复启动。"; return }
@@ -837,16 +838,16 @@ final class LinkModel: ObservableObject {
         }
         do {
             try p.run(); coreStartedAt = Date(); child = p; append("核心启动：pid=\(p.processIdentifier)"); running = true; title = "正在启动连接"; detail = "正在准备加密连接。"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
-                guard self.running, self.desired, self.generation == token else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self = self, self.running, self.desired, self.generation == token else { return }
                 let channel = CoreChannel(path: self.ipcPath); self.channel = channel
                 channel.connect(onMessage: { [weak self] message in guard self?.generation == token else { return }; self?.handle(message) }, onClosed: { [weak self] in
                     guard let self = self, self.generation == token, self.running, self.desired else { return }
                     self.coreReady = false; self.connected = false; self.scheduleRecovery("共享状态通道断开")
                 })
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-                guard self.generation == token, self.running, self.desired, !self.coreReady else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self = self, self.generation == token, self.running, self.desired, !self.coreReady else { return }
                 self.recoveryBlocked = true; self.title = "共享状态通道暂未响应"
                 self.detail = "保留进程，请检查权限与日志后手动停止重试。"
                 self.append("启动超过 10 秒且未收到核心状态，暂停自动恢复，不强制终止。")
@@ -1093,8 +1094,46 @@ final class LinkModel: ObservableObject {
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    static weak var pendingModel: LinkModel?
     weak var model: LinkModel?
+    weak var mainWindow: NSWindow?
+    private var hostedWindow: NSWindow?
+    var openMainWindow: (() -> Void)?
     var item: NSStatusItem?
+    func registerWindow(_ window: NSWindow?) {
+        guard let window = window else { return }
+        mainWindow = window
+        window.delegate = self
+        window.title = "LinkDesk"
+        window.isRestorable = false
+    }
+    private func findMainWindow() -> NSWindow? {
+        if let window = mainWindow { return window }
+        if let window = hostedWindow { return window }
+        return NSApp.windows.first(where: { $0.title == "LinkDesk" })
+    }
+    private func presentFallbackWindow() {
+        if let window = findMainWindow() {
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            return
+        }
+        guard let model = model ?? Self.pendingModel else { return }
+        attach(model: model)
+        let controller = NSHostingController(rootView: LinkDeskMainContent(model: model, delegate: self))
+        let window = NSWindow(contentViewController: controller)
+        window.title = "LinkDesk"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.setContentSize(NSSize(width: 1030, height: 720))
+        window.isRestorable = false
+        window.delegate = self
+        window.center()
+        hostedWindow = window
+        mainWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
     private var cancellables: Set<AnyCancellable> = []
     private let statusMenuItem = NSMenuItem(title: "状态：准备连接", action: nil, keyEquivalent: "")
     private let toggleMenuItem = NSMenuItem(title: "启动共享", action: #selector(toggleSharing), keyEquivalent: "")
@@ -1138,10 +1177,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         button.toolTip = tooltip
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if let existing = others.first {
+                existing.activate(options: [.activateIgnoringOtherApps])
+                NSApp.terminate(nil)
+                return
+            }
+        }
         if let url = Bundle.main.url(forResource: "LinkDesk", withExtension: "icns"), let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item?.button?.image = NSImage(systemSymbolName: "rectangle.connected.to.line.below", accessibilityDescription: "LinkDesk")
-        if let model = model {
+        if let pending = Self.pendingModel {
+            attach(model: pending)
+            pending.beginAutomaticStart()
+        } else if let model = model {
             updateStatusIcon(connected: model.connected, running: model.running, standby: model.hotspotStandby)
         }
         let menu = NSMenu()
@@ -1155,6 +1205,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出并停止共享", action: #selector(quitApp), keyEquivalent: ""); quit.target = self; menu.addItem(quit)
         item?.menu = menu
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self else { return }
+            if self.findMainWindow() == nil {
+                self.showWindow()
+            }
+        }
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard let model = model else { return }
@@ -1175,11 +1231,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         guard let model = model else { return }
         model.enableHotspotTemporaryOverride()
     }
-    @objc func showWindow() { NSApp.activate(ignoringOtherApps: true); NSApp.windows.first(where: { $0.title == "LinkDesk" })?.makeKeyAndOrderFront(nil) }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return false }
+    @objc func showWindow() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = findMainWindow() {
+            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+            return
+        }
+        if let openMainWindow = openMainWindow {
+            openMainWindow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self = self else { return }
+                if let window = self.findMainWindow() {
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                    window.orderFrontRegardless()
+                } else {
+                    self.presentFallbackWindow()
+                }
+            }
+            return
+        }
+        presentFallbackWindow()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return findMainWindow() == nil
+    }
     @objc func quitApp() { NSApp.terminate(nil) }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if model?.background == true { sender.orderOut(nil); return false }
+        if model?.background == true {
+            mainWindow = sender
+            sender.orderOut(nil)
+            NSApp.setActivationPolicy(.accessory)
+            return false
+        }
         NSApp.terminate(nil); return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -1187,29 +1276,49 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 }
 struct WindowHook: NSViewRepresentable {
     let delegate: AppDelegate
-    func makeNSView(context: Context) -> NSView { let view = NSView(); DispatchQueue.main.async { view.window?.delegate = delegate; view.window?.title = "LinkDesk" }; return view }
+    func makeNSView(context: Context) -> NSView { let view = NSView(); DispatchQueue.main.async { delegate.registerWindow(view.window) }; return view }
     func updateNSView(_ view: NSView, context: Context) {}
+}
+
+struct LinkDeskMainContent: View {
+    @ObservedObject var model: LinkModel
+    let delegate: AppDelegate
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        RootView(model: model)
+            .background(WindowHook(delegate: delegate))
+            .onAppear {
+                delegate.attach(model: model)
+                delegate.openMainWindow = { openWindow(id: "main") }
+            }
+            .alert("需要处理", isPresented: Binding(get: { model.issue != nil }, set: { if !$0 { model.issue = nil } })) {
+                if model.issue?.contains("设备控制") == true || model.issue?.contains("辅助功能") == true { Button("打开系统设置") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!); model.issue = nil } }
+                Button("知道了") { model.issue = nil }
+            } message: { Text(model.issue ?? "") }
+            .sheet(isPresented: Binding(get: { model.pairing != nil }, set: { if !$0 { model.pairing = nil } })) {
+                VStack(alignment: .leading, spacing: 18) {
+                    Image(systemName: "lock.shield").font(.system(size: 32)).foregroundStyle(accent)
+                    Text("确认 \(model.pairingLabel)").font(.title2.bold())
+                    Text("请与另一台电脑显示的本地指纹核对。只有完全一致时才允许配对。")
+                    Text(model.pairing ?? "").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    HStack { Button("暂不配对") { model.pairing = nil }; Spacer(); Button("指纹一致，配对并选择") { model.trustPeer() }.buttonStyle(.borderedProminent).tint(accent) }
+                }.padding(28).frame(width: 480)
+            }
+    }
 }
 
 @main struct LinkDeskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject var model = LinkModel()
+    @StateObject private var model: LinkModel
+    init() {
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
+        let sharedModel = LinkModel()
+        _model = StateObject(wrappedValue: sharedModel)
+        AppDelegate.pendingModel = sharedModel
+    }
     var body: some Scene {
         Window("LinkDesk", id: "main") {
-            RootView(model: model).background(WindowHook(delegate: delegate)).onAppear { delegate.attach(model: model); model.beginAutomaticStart() }
-                .alert("需要处理", isPresented: Binding(get: { model.issue != nil }, set: { if !$0 { model.issue = nil } })) {
-                    if model.issue?.contains("设备控制") == true || model.issue?.contains("辅助功能") == true { Button("打开系统设置") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!); model.issue = nil } }
-                    Button("知道了") { model.issue = nil }
-                } message: { Text(model.issue ?? "") }
-                .sheet(isPresented: Binding(get: { model.pairing != nil }, set: { if !$0 { model.pairing = nil } })) {
-                    VStack(alignment: .leading, spacing: 18) {
-                        Image(systemName: "lock.shield").font(.system(size: 32)).foregroundStyle(accent)
-                        Text("确认 \(model.pairingLabel)").font(.title2.bold())
-                        Text("请与另一台电脑显示的本地指纹核对。只有完全一致时才允许配对。")
-                        Text(model.pairing ?? "").font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        HStack { Button("暂不配对") { model.pairing = nil }; Spacer(); Button("指纹一致，配对并选择") { model.trustPeer() }.buttonStyle(.borderedProminent).tint(accent) }
-                    }.padding(28).frame(width: 480)
-                }
+            LinkDeskMainContent(model: model, delegate: delegate)
         }.defaultSize(width: 1030, height: 720).windowResizability(.contentSize)
     }
 }
@@ -1377,7 +1486,7 @@ struct RootView: View {
             Divider()
             settingRow("网络恢复与唤醒后重连", "保留正常核心；只恢复已开始的共享。手动停止后保持停止。", $model.autoConnect)
             Divider()
-            settingRow("关闭窗口后留在后台", "窗口关闭后继续共享，通过菜单栏图标重新打开。", $model.background)
+            settingRow("关闭窗口后留在后台", "窗口关闭后隐藏程序坞图标并在后台继续运行，通过顶部菜单栏图标重新打开。", $model.background)
             Divider()
             settingRow("局域网发现与自动查找", "发现同一局域网的电脑，核对所选设备身份后更新地址。", $model.allowDiscovery)
         }.padding(24).background(.white, in: RoundedRectangle(cornerRadius: 20))
